@@ -255,3 +255,24 @@ test("an explicit provider error leaves existing executor recovery in control", 
   assert.equal(streamReady, false);
   assert.equal(await result.response.text(), completion + done);
 });
+
+test("single-attempt operation stops at its deadline and lets the caller choose the next provider", async () => {
+  let dispatches = 0;
+  await assert.rejects(
+    executeWithFirstProgressRetry({
+      budgets: { firstAttemptMs: 20, retryMs: 20 },
+      signal: new AbortController().signal,
+      singleAttempt: true,
+      execute: (signal, awaitProgress) =>
+        awaitProgress(async (options) => {
+          assert.equal(options.singleUpstreamAttempt, true);
+          dispatches++;
+          await delay(200, undefined, { signal });
+          return { response: new Response() };
+        }),
+      onRetry: () => assert.fail("same-provider retry must be disabled"),
+    }),
+    { code: "CHAT_FIRST_PROGRESS_TIMEOUT", status: 504 }
+  );
+  assert.equal(dispatches, 1);
+});

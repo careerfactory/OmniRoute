@@ -91,6 +91,7 @@ export async function executeWithFirstProgressRetry<T extends { response: Respon
   signal,
   execute,
   onRetry,
+  singleAttempt = false,
 }: {
   budgets: Budgets;
   signal: AbortSignal;
@@ -99,6 +100,7 @@ export async function executeWithFirstProgressRetry<T extends { response: Respon
     awaitProgress: (dispatch: (options: DispatchOptions) => Promise<T>) => Promise<T>
   ) => Promise<T>;
   onRetry: (phase: "headers" | "stream") => void;
+  singleAttempt?: boolean;
 }): Promise<{ result: T; streamReady: boolean }> {
   let deadline = 0;
   let phase: "headers" | "stream" = "headers";
@@ -141,7 +143,7 @@ export async function executeWithFirstProgressRetry<T extends { response: Respon
         // A redrive caused by this policy owns its one physical attempt.
         let hasUpstreamFailure = false;
         const raw = await dispatch({
-          singleUpstreamAttempt: isRetry,
+          singleUpstreamAttempt: isRetry || singleAttempt,
           onUpstreamResponse: isRetry
             ? undefined
             : (status) => {
@@ -180,7 +182,7 @@ export async function executeWithFirstProgressRetry<T extends { response: Respon
     } catch (error) {
       signal.throwIfAborted();
       if (controller.signal.aborted) {
-        if (isRetry) throw controller.signal.reason;
+        if (isRetry || singleAttempt) throw controller.signal.reason;
         return null;
       }
       throw error;

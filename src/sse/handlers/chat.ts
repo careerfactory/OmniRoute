@@ -819,8 +819,27 @@ export async function handleChat(
   }
   telemetry.endPhase();
 
-  // Single model request
-  const response = await handleSingleModelChat(
+  // The loopback chat prerouter supplies this marker only after admitting both
+  // published routes for the default public alias. The explicit supplier aliases
+  // never receive it. Keep the second provider inside this same SSE pipeline.
+  const fallbackModel = "or/anthropic/claude-sonnet-4.6";
+  const canFailOver =
+    process.env.OMNIROUTE_CLAUDE_SONNET_PROVIDER_FALLBACK === "1" &&
+    request.headers.get("x-smartaipack-claude-fallback") === "1" &&
+    url.pathname === "/v1/chat/completions" &&
+    resolvedModelStr === "chat/claude-sonnet-4-6" &&
+    body.stream === true &&
+    Boolean(apiKeyInfo?.id) &&
+    !requestedConnectionId;
+  let firstAttemptTimedOut = false;
+  const requestOptions = {
+    sessionId,
+    sessionAffinityKey,
+    forceLiveComboTest: isComboLiveTest,
+    forcedConnectionId: requestedConnectionId,
+    correlationId: reqId,
+  };
+  let response = await handleSingleModelChat(
     body,
     resolvedModelStr,
     clientRawRequest,
@@ -828,16 +847,54 @@ export async function handleChat(
     null,
     apiKeyInfo,
     telemetry,
-    {
-      sessionId,
-      sessionAffinityKey,
-      forceLiveComboTest: isComboLiveTest,
-      forcedConnectionId: requestedConnectionId,
-      correlationId: reqId,
-    },
-    null,
-    false
+    canFailOver
+      ? {
+          ...requestOptions,
+          firstProgressMode: "primary",
+          onFirstProgressTimeout: () => {
+            firstAttemptTimedOut = true;
+          },
+        }
+      : requestOptions
   );
+  if (firstAttemptTimedOut && !request.signal.aborted) {
+    const fallbackPolicy = await enforceApiKeyPolicy(request, fallbackModel);
+    if (
+      !fallbackPolicy.rejection &&
+      fallbackPolicy.apiKeyInfo?.id === apiKeyInfo?.id &&
+      !request.signal.aborted
+    ) {
+      await response.body?.cancel().catch(() => {});
+      const fallbackBody = { ...body, model: fallbackModel };
+      log.warn("CLAUDE_PROVIDER_FALLBACK", `correlationId=${reqId} chat to or`);
+      const attempt = new AbortController();
+      const retryMs = Math.min(
+        30_000,
+        Number(process.env.OMNIROUTE_CHAT_FIRST_PROGRESS_TIMEOUT_MS)
+      );
+      const timer = setTimeout(
+        () => attempt.abort(new DOMException("Fallback deadline exceeded", "TimeoutError")),
+        retryMs
+      );
+      try {
+        response = await handleSingleModelChat(
+          fallbackBody,
+          fallbackModel,
+          {
+            ...buildClientRawRequest(request, fallbackBody),
+            signal: AbortSignal.any([request.signal, attempt.signal]),
+          },
+          request,
+          null,
+          fallbackPolicy.apiKeyInfo,
+          telemetry,
+          { ...requestOptions, firstProgressMode: "fallback", emergencyFallbackTried: true }
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
   recordTelemetry(telemetry);
   return withCorrelationId(withSessionHeader(response, sessionId), reqId);
 }
@@ -877,6 +934,8 @@ async function handleSingleModelChat(
     comboStepId?: string | null;
     comboExecutionKey?: string | null;
     skipUpstreamRetry?: boolean;
+    firstProgressMode?: "standard" | "primary" | "fallback";
+    onFirstProgressTimeout?: () => void;
     allowRateLimitedConnection?: boolean;
     preselectedCredentials?: any;
     cachedSettings?: any;
@@ -1289,6 +1348,7 @@ async function handleSingleModelChat(
         providerProfile,
         cachedSettings: runtimeOptions.cachedSettings,
         skipUpstreamRetry: runtimeOptions.skipUpstreamRetry ?? false,
+        firstProgressMode: runtimeOptions.firstProgressMode,
         correlationId: runtimeOptions?.correlationId ?? null,
         modelPinned: runtimeOptions?.modelPinned ?? false,
       });
@@ -1330,7 +1390,13 @@ async function handleSingleModelChat(
         return result.response;
       }
 
-      if ("firstProgressTerminal" in result && result.firstProgressTerminal) {
+      if (result.errorCode === "CHAT_FIRST_PROGRESS_TIMEOUT") {
+        runtimeOptions.onFirstProgressTimeout?.();
+      }
+      if (
+        runtimeOptions.firstProgressMode === "fallback" ||
+        ("firstProgressTerminal" in result && result.firstProgressTerminal)
+      ) {
         return withSelectedConnectionHeader(result.response, credentials?.connectionId);
       }
 

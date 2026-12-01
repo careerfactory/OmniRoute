@@ -378,6 +378,7 @@ export async function handleChatCore({
   comboExecutionKey = null,
   cachedSettings = null,
   skipUpstreamRetry = false,
+  firstProgressMode = "standard",
   createPiiTransform = null,
   correlationId = null,
   modelPinned = false,
@@ -2387,7 +2388,11 @@ export async function handleChatCore({
                 );
               const guarded = progressPolicy
                 ? await executeWithFirstProgressRetry({
-                    budgets: progressPolicy,
+                    budgets:
+                      firstProgressMode === "fallback"
+                        ? { firstAttemptMs: progressPolicy.retryMs, retryMs: 0 }
+                        : progressPolicy,
+                    singleAttempt: firstProgressMode !== "standard",
                     signal: streamController.signal,
                     execute: executeAttempt,
                     onRetry: (phase) => {
@@ -2582,7 +2587,7 @@ export async function handleChatCore({
                 const okStatus = res.response.status >= 200 && res.response.status < 300;
                 let streamRecoveryEnabled = false;
                 let continueMidStreamEnabled = false;
-                if (okStatus && !firstProgressRetried) {
+                if (okStatus && !firstProgressRetried && firstProgressMode === "standard") {
                   try {
                     // Reuse the request-consolidated settings read (see line ~2076) — no
                     // second DB/cache hit. Default OFF when the setting is absent.

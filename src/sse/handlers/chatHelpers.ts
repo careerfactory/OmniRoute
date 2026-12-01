@@ -382,6 +382,7 @@ export async function executeChatWithBreaker({
   providerProfile,
   cachedSettings,
   skipUpstreamRetry = false,
+  firstProgressMode = "standard",
   trafficType = "production",
   correlationId = null,
   modelPinned = false,
@@ -419,6 +420,7 @@ export async function executeChatWithBreaker({
             comboExecutionKey,
             cachedSettings,
             skipUpstreamRetry,
+            firstProgressMode,
             trafficType: normalizedTrafficType,
             correlationId,
             modelPinned,
@@ -692,7 +694,10 @@ export async function safeResolveProxy(connectionId: string, apiKeyId?: string) 
     // is dead/inactive must fail closed — egressing on the real IP leaks it. Reuse
     // the existing proxy-resolution-failure policy (blocks by default; PROXY_FAIL_OPEN
     // opts back into direct). Explicit "proxy off" is not a leak (see the guard).
-    if (!(resolved as { proxy?: unknown } | null)?.proxy && hasBlockingProxyAssignment(connectionId)) {
+    if (
+      !(resolved as { proxy?: unknown } | null)?.proxy &&
+      hasBlockingProxyAssignment(connectionId)
+    ) {
       return decideProxyResolutionFailure(
         Object.assign(
           new Error(
