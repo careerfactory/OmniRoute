@@ -134,7 +134,26 @@ function processStreamReadinessEvent(state: StreamReadinessSignalState): boolean
   try {
     const payload = JSON.parse(data);
     if (!state.requireProgress) return hasNonPingStructuredPayload(payload, eventType);
-    if (!isRecord(payload) || isPingEventType(getPayloadType(payload, eventType))) return false;
+    if (!isRecord(payload)) return false;
+    const payloadType = getPayloadType(payload, eventType);
+    if (isPingEventType(payloadType)) return false;
+    if (
+      [
+        "message_stop",
+        "error",
+        "response.completed",
+        "response.incomplete",
+        "response.failed",
+      ].includes(payloadType)
+    )
+      return true;
+    if (
+      payloadType === "message_delta" &&
+      isRecord(payload.delta) &&
+      hasNonEmptyString(payload.delta.stop_reason)
+    ) {
+      return true;
+    }
     const choices = Array.isArray(payload.choices) ? payload.choices : [];
     return (
       payload.error != null ||

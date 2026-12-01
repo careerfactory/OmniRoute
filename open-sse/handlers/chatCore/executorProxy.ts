@@ -61,6 +61,7 @@ export async function resolveExecutorWithProxy(prov: string, log?: LoggerLike) {
     stream: boolean;
     credentials: unknown;
     signal?: AbortSignal | null;
+    singleUpstreamAttempt?: boolean;
     log?: unknown;
     upstreamExtraHeaders?: Record<string, string> | null;
   }) => {
@@ -68,6 +69,8 @@ export async function resolveExecutorWithProxy(prov: string, log?: LoggerLike) {
     try {
       result = await nativeExec.execute(input);
     } catch (err) {
+      input.signal?.throwIfAborted();
+      if (input.singleUpstreamAttempt) throw err;
       const errMsg = err instanceof Error ? err.message : String(err);
       log?.info?.("UPSTREAM_PROXY", `${prov} native error (${errMsg}), retrying via CLIProxyAPI`);
       try {
@@ -79,7 +82,7 @@ export async function resolveExecutorWithProxy(prov: string, log?: LoggerLike) {
       }
     }
 
-    if (!isRetryableStatus(result.response.status)) {
+    if (input.singleUpstreamAttempt || !isRetryableStatus(result.response.status)) {
       return result;
     }
     log?.info?.(

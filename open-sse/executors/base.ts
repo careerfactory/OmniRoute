@@ -163,6 +163,8 @@ export type ExecuteInput = {
   skipUpstreamRetry?: boolean;
   /** The caller owns the attempt budget, so return the first HTTP response. */
   singleUpstreamAttempt?: boolean;
+  /** Observe HTTP status before the existing executor fallback or retry policy. */
+  onUpstreamResponse?: (status: number) => void;
   /** Delegated Context Editing (Claude only): when enabled, attach the
    * `context_management.clear_tool_uses` strategy so the provider clears stale
    * tool-use blocks server-side. Honored only on the genuine `claude` path. */
@@ -572,6 +574,7 @@ export class BaseExecutor {
       clientHeaders,
       skipUpstreamRetry = false,
       singleUpstreamAttempt = false,
+      onUpstreamResponse,
       onCredentialsRefreshed,
       contextEditing,
     } = input;
@@ -1208,6 +1211,7 @@ export class BaseExecutor {
         };
 
         let response = await fetchWithStartTimeout(url, fetchOptions);
+        onUpstreamResponse?.(response.status);
         if (singleUpstreamAttempt) {
           return { response, url, headers: finalHeaders, transformedBody: serializedBody };
         }
@@ -1306,6 +1310,7 @@ export class BaseExecutor {
           log?.warn?.("TIMEOUT", `Fetch timeout after ${this.getTimeoutMs()}ms on ${url}`);
         }
         lastError = err;
+        signal?.throwIfAborted();
         if (!singleUpstreamAttempt && !skipUpstreamRetry && urlIndex + 1 < fallbackCount) {
           log?.debug?.("RETRY", `Error on ${url}, trying fallback ${urlIndex + 1}`);
           continue;

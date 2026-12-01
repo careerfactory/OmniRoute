@@ -2323,15 +2323,18 @@ export async function handleChatCore({
               const progressPolicy =
                 stream && upstreamStream && !isCombo
                   ? resolveFirstProgressRetry({
-                      apiKeyId: apiKeyInfo?.id,
-                      connectionId: attemptConnectionId,
                       endpoint: endpointPath,
+                      provider,
                       model: modelToCall,
                       longRunning: agentGoalPolicy.detected,
                       body,
                     })
                   : null;
-              const dispatch = async (attemptSignal: AbortSignal) =>
+              type AttemptOptions = {
+                singleUpstreamAttempt?: boolean;
+                onUpstreamResponse?: (status: number) => void;
+              };
+              const dispatch = async (attemptSignal: AbortSignal, options?: AttemptOptions) =>
                 normalizeExecutorResult(
                   await executeWithUpstreamStartTimeout({
                     executor,
@@ -2356,7 +2359,7 @@ export async function handleChatCore({
                           ),
                           onCredentialsRefreshed,
                           skipUpstreamRetry,
-                          singleUpstreamAttempt: progressPolicy !== null,
+                          ...options,
                           contextEditing: { enabled: contextEditingEnabled },
                         })
                       ),
@@ -2365,7 +2368,9 @@ export async function handleChatCore({
               const executeAttempt = (
                 attemptSignal: AbortSignal,
                 awaitProgress: (
-                  dispatch: () => Promise<ReturnType<typeof normalizeExecutorResult>>
+                  dispatch: (
+                    options?: AttemptOptions
+                  ) => Promise<ReturnType<typeof normalizeExecutorResult>>
                 ) => Promise<ReturnType<typeof normalizeExecutorResult>> = (dispatch) => dispatch()
               ) =>
                 withRateLimit(
@@ -2376,7 +2381,7 @@ export async function handleChatCore({
                     trace("inside_rate_limit", { connectionId: attemptConnectionId });
                     providerDispatchTrace?.phase("queue_exit");
                     updatePendingScope(pendingScope, { stage: "rate_limit_slot_acquired" });
-                    return awaitProgress(() => dispatch(attemptSignal));
+                    return awaitProgress((options) => dispatch(attemptSignal, options));
                   },
                   attemptSignal
                 );

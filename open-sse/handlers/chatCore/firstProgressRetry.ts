@@ -1,44 +1,62 @@
 import { HTTP_STATUS } from "../../config/constants.ts";
 import { ensureStreamReadiness } from "../../utils/streamReadiness.ts";
 
-const MODELS = new Set(["deepseek/deepseek-v4.1-flash", "openai/gpt-6.1-sol"]);
-const CHAT_ENDPOINTS = new Set(["/v1/chat/completions", "/api/v1/chat/completions"]);
-const RETRY_BUDGET_MS = 30_000;
+import { getImageModelEntry } from "../../config/imageRegistry.ts";
+import { getResolvedModelCapabilities } from "@/lib/modelCapabilities";
+import { MAX_TIMER_TIMEOUT_MS } from "@/shared/utils/runtimeTimeouts";
 
+const CHAT_ENDPOINTS = new Set(["/v1/chat/completions", "/api/v1/chat/completions"]);
+const EXTRA_CONTEXT_BUDGET_MS = 30_000;
+const MAX_RETRY_BUDGET_MS = 30_000;
 type Budgets = { firstAttemptMs: number; retryMs: number };
+type DispatchOptions = {
+  singleUpstreamAttempt: boolean;
+  onUpstreamResponse?: (status: number) => void;
+};
 
 export function resolveFirstProgressRetry({
-  apiKeyId,
-  connectionId,
   endpoint,
+  provider,
   model,
   longRunning,
   body,
 }: {
-  apiKeyId?: string | null;
-  connectionId?: string | null;
   endpoint: string;
+  provider: string;
   model: string;
   longRunning: boolean;
   body: Record<string, unknown>;
 }): Budgets | null {
+  const baseMs = Number(process.env.OMNIROUTE_CHAT_FIRST_PROGRESS_TIMEOUT_MS);
   if (
+    !Number.isSafeInteger(baseMs) ||
+    baseMs <= 0 ||
+    baseMs > MAX_TIMER_TIMEOUT_MS - EXTRA_CONTEXT_BUDGET_MS ||
     longRunning ||
-    !CHAT_ENDPOINTS.has(endpoint) ||
-    !MODELS.has(model) ||
-    !connectionId ||
-    connectionId !== process.env.OMNIROUTE_CHAT_FIRST_PROGRESS_RETRY_CONNECTION_ID ||
-    !apiKeyId ||
-    !process.env.OMNIROUTE_CHAT_FIRST_PROGRESS_RETRY_KEY_IDS?.split(",")
-      .map((id) => id.trim())
-      .includes(apiKeyId)
+    !CHAT_ENDPOINTS.has(endpoint)
   ) {
     return null;
   }
 
+  if (
+    (Array.isArray(body.modalities) && body.modalities.some((kind) => kind !== "text")) ||
+    (Array.isArray(body.tools) && body.tools.some((tool) => tool?.type === "image_generation"))
+  ) {
+    return null;
+  }
+
+  const imageEntry = getImageModelEntry(`${provider}/${model}`) ?? getImageModelEntry(model);
+  // These entries reuse a normal chat model to host the separate image tool.
+  if (imageEntry && imageEntry.provider !== "codex" && imageEntry.provider !== "chatgpt-web")
+    return null;
+
+  const { modalitiesOutput } = getResolvedModelCapabilities({ provider, model });
+  if (modalitiesOutput.some((kind) => kind !== "text")) return null;
+
   const reasoning = body.reasoning as { effort?: unknown; max_tokens?: unknown; exclude?: unknown };
   const thinking = body.thinking as { type?: unknown };
-  const effort = body.reasoning_effort ?? reasoning?.effort;
+  const outputConfig = body.output_config as { effort?: unknown };
+  const effort = body.reasoning_effort ?? reasoning?.effort ?? outputConfig?.effort;
   if (
     (effort != null && !["none", "minimal", "low", "medium"].includes(String(effort))) ||
     reasoning?.max_tokens != null ||
@@ -54,8 +72,9 @@ export function resolveFirstProgressRetry({
   const size = Buffer.byteLength(JSON.stringify(body));
   if (size > 240_000) return null;
   return {
-    firstAttemptMs: size >= 40_000 || model === "openai/gpt-6.1-sol" ? 75_000 : 45_000,
-    retryMs: RETRY_BUDGET_MS,
+    firstAttemptMs:
+      size >= 40_000 || effort === "medium" ? baseMs + EXTRA_CONTEXT_BUDGET_MS : baseMs,
+    retryMs: Math.min(baseMs, MAX_RETRY_BUDGET_MS),
   };
 }
 
@@ -77,7 +96,7 @@ export async function executeWithFirstProgressRetry<T extends { response: Respon
   signal: AbortSignal;
   execute: (
     signal: AbortSignal,
-    awaitProgress: (dispatch: () => Promise<T>) => Promise<T>
+    awaitProgress: (dispatch: (options: DispatchOptions) => Promise<T>) => Promise<T>
   ) => Promise<T>;
   onRetry: (phase: "headers" | "stream") => void;
 }): Promise<{ result: T; streamReady: boolean }> {
@@ -118,8 +137,22 @@ export async function executeWithFirstProgressRetry<T extends { response: Respon
           timer = setTimeout(expire, budgets.firstAttemptMs);
         }
         phase = "headers";
-        const raw = await dispatch();
+        // Keep the executor's established behavior for explicit HTTP failures.
+        // A redrive caused by this policy owns its one physical attempt.
+        let hasUpstreamFailure = false;
+        const raw = await dispatch({
+          singleUpstreamAttempt: isRetry,
+          onUpstreamResponse: isRetry
+            ? undefined
+            : (status) => {
+                if (status >= 300) {
+                  hasUpstreamFailure = true;
+                  clearTimeout(timer);
+                }
+              },
+        });
         attemptSignal.throwIfAborted();
+        if (hasUpstreamFailure) return raw;
         const contentType = raw.response.headers.get("content-type") ?? "";
         if (!raw.response.ok || !/^text\/event-stream(?:\s*;|$)/i.test(contentType)) return raw;
 
