@@ -278,9 +278,7 @@ test("OpenAI -> Claude does not leave tool results separated from their tool use
     (message) =>
       message.role === "user" &&
       message.content.some(
-        (block) =>
-          block.type === "text" &&
-          block.text === "Please wait before using that result."
+        (block) => block.type === "text" && block.text === "Please wait before using that result."
       )
   );
   assert.ok(
@@ -720,4 +718,40 @@ test("OpenAI -> Claude treats developer role as system (fix for Responses API â†
   // Exactly one user message
   const userMessages = result.messages.filter((m) => m.role === "user");
   assert.equal(userMessages.length, 1, "expected exactly one user message");
+});
+
+test("OpenRouter GPT-6.2 preserves the requested effort and output limit through Messages", () => {
+  const openRouter = { providerSpecificData: { baseUrl: "https://openrouter.ai/api/v1/" } };
+  const otherProvider = { providerSpecificData: { baseUrl: "https://api.anthropic.com/v1" } };
+  const base = { max_tokens: 192, messages: [{ role: "user", content: "OK" }] };
+
+  for (const model of ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra"]) {
+    for (const effort of ["low", "medium", "high", "xhigh", "max", "invalid"]) {
+      for (const options of [{ reasoning_effort: effort }, { reasoning: { effort } }]) {
+        const result = openaiToClaudeRequest(model, { ...base, ...options }, true, openRouter);
+        assert.equal(result.output_config?.effort, effort);
+        assert.equal(result.thinking, undefined);
+        assert.equal(result.max_tokens, 192);
+      }
+    }
+    const ordinary = openaiToClaudeRequest(
+      model,
+      { ...base, reasoning_effort: "high" },
+      true,
+      otherProvider
+    );
+    assert.notEqual(ordinary.thinking, undefined);
+    assert.equal(ordinary.output_config?.effort, undefined);
+    const omitted = openaiToClaudeRequest(model, base, true, openRouter);
+    assert.equal(omitted.output_config?.effort, undefined);
+  }
+
+  const claude = openaiToClaudeRequest(
+    "claude-sonnet-4-6",
+    { ...base, reasoning_effort: "high" },
+    true,
+    openRouter
+  );
+  assert.notEqual(claude.thinking, undefined);
+  assert.equal(claude.output_config?.effort, undefined);
 });

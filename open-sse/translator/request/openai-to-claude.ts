@@ -114,7 +114,12 @@ export function normalizeContentToString(content: string | unknown[] | null | un
 }
 
 // Convert OpenAI request to Claude format
-export function openaiToClaudeRequest(model, body, stream) {
+export function openaiToClaudeRequest(
+  model,
+  body,
+  stream,
+  credentials?: { providerSpecificData?: { baseUrl?: unknown } }
+) {
   // Check if tool prefix should be disabled (configured per-provider or global)
   const disableToolPrefix = body?._disableToolPrefix === true;
 
@@ -226,6 +231,20 @@ export function openaiToClaudeRequest(model, body, stream) {
         };
       }
     }
+  }
+
+  // OpenRouter's GPT-6.2 relay accepts the requested level in the Messages
+  // format. A Claude budget would replace that level and inflate max_tokens.
+  const openRouterBaseUrl = credentials?.providerSpecificData?.baseUrl;
+  const openRouterEffort = body.reasoning_effort ?? body.reasoning?.effort;
+  if (
+    (model === "openai/gpt-6.2-sol" || model === "openai/gpt-6.2-astra") &&
+    typeof openRouterBaseUrl === "string" &&
+    openRouterBaseUrl.replace(/\/$/, "") === "https://openrouter.ai/api/v1" &&
+    typeof openRouterEffort === "string"
+  ) {
+    result.output_config = { ...result.output_config, effort: openRouterEffort };
+    delete result.thinking;
   }
 
   // Fit thinking budget within the model's output cap and ensure
@@ -622,7 +641,12 @@ function getContentBlocksFromMessage(
       (b) => b.type === "thinking" || b.type === "redacted_thinking"
     );
     const hasToolUseBlock = blocks.some((b) => b.type === "tool_use");
-    if (msg.reasoning_content && thinkingEnabledForRequest && hasToolUseBlock && !hasThinkingBlock) {
+    if (
+      msg.reasoning_content &&
+      thinkingEnabledForRequest &&
+      hasToolUseBlock &&
+      !hasThinkingBlock
+    ) {
       blocks.unshift({
         type: "redacted_thinking",
         data: DEFAULT_THINKING_CLAUDE_SIGNATURE,
