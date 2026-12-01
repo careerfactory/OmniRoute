@@ -115,6 +115,7 @@ type StreamReadinessSignalState = {
   currentEvent: string;
   dataLines: string[];
   pendingLine: string;
+  requireProgress?: boolean;
 };
 
 function resetCurrentEvent(state: StreamReadinessSignalState): void {
@@ -127,10 +128,29 @@ function processStreamReadinessEvent(state: StreamReadinessSignalState): boolean
   const data = state.dataLines.join("\n").trim();
   resetCurrentEvent(state);
 
-  if (isPingEventType(eventType) || !data || data === "[DONE]") return false;
+  if (isPingEventType(eventType) || !data) return false;
+  if (data === "[DONE]") return state.requireProgress === true;
 
   try {
-    return hasNonPingStructuredPayload(JSON.parse(data), eventType);
+    const payload = JSON.parse(data);
+    if (!state.requireProgress) return hasNonPingStructuredPayload(payload, eventType);
+    if (!isRecord(payload) || isPingEventType(getPayloadType(payload, eventType))) return false;
+    const choices = Array.isArray(payload.choices) ? payload.choices : [];
+    return (
+      payload.error != null ||
+      hasUsefulJsonPayload(payload) ||
+      choices.some((choice) => {
+        if (!isRecord(choice)) return false;
+        if (hasNonEmptyString(choice.finish_reason)) return true;
+        if (!isRecord(choice.delta)) return false;
+        const { reasoning_details: reasoning, tool_calls: tools } = choice.delta;
+        return (
+          (Array.isArray(reasoning) && reasoning.length > 0) ||
+          (Array.isArray(tools) &&
+            tools.some((tool) => isRecord(tool) && hasNonEmptyString(tool.id)))
+        );
+      })
+    );
   } catch {
     return data.length > 0;
   }
@@ -232,17 +252,28 @@ function prependBufferedChunks(
 
 function readWithTimeout(
   reader: ReadableStreamDefaultReader<Uint8Array>,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<ReadableStreamReadResult<Uint8Array>> {
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error("STREAM_READINESS_TIMEOUT")), timeoutMs);
+    signal?.throwIfAborted();
+    const onAbort = () => reject(signal?.reason);
+    const timeout =
+      timeoutMs > 0
+        ? setTimeout(() => reject(new Error("STREAM_READINESS_TIMEOUT")), timeoutMs)
+        : undefined;
+    const cleanup = () => {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     reader.read().then(
       (value) => {
-        clearTimeout(timeout);
+        cleanup();
         resolve(value);
       },
       (error) => {
-        clearTimeout(timeout);
+        cleanup();
         reject(error);
       }
     );
@@ -253,12 +284,14 @@ export async function ensureStreamReadiness(
   response: Response,
   options: {
     timeoutMs: number;
+    signal?: AbortSignal;
+    requireProgress?: boolean;
     provider?: string | null;
     model?: string | null;
     log?: StreamReadinessLogger | null;
   }
 ): Promise<StreamReadinessResult> {
-  if (!response.body || options.timeoutMs <= 0) return { ok: true, response };
+  if (!response.body || (options.timeoutMs <= 0 && !options.signal)) return { ok: true, response };
 
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -267,6 +300,7 @@ export async function ensureStreamReadiness(
     currentEvent: "",
     dataLines: [],
     pendingLine: "",
+    requireProgress: options.requireProgress,
   };
   const startedAt = Date.now();
   const effectiveTimeoutMs = Math.max(0, Math.floor(options.timeoutMs));
@@ -286,7 +320,7 @@ export async function ensureStreamReadiness(
   try {
     while (true) {
       const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) {
+      if (effectiveTimeoutMs > 0 && remainingMs <= 0) {
         const reason = timeoutReason();
         options.log?.warn?.(
           "STREAM",
@@ -309,8 +343,15 @@ export async function ensureStreamReadiness(
 
       let readResult: ReadableStreamReadResult<Uint8Array>;
       try {
-        readResult = await readWithTimeout(reader, remainingMs);
-      } catch {
+        readResult = await readWithTimeout(reader, remainingMs, options.signal);
+      } catch (error) {
+        if (options.signal?.aborted) {
+          // The transport has already been signaled. A broken body must not
+          // postpone the next attempt by hanging on its cancel promise.
+          void reader.cancel(options.signal.reason).catch(() => {});
+          throw error;
+        }
+        if (options.requireProgress) throw error;
         const reason = timeoutReason();
         options.log?.warn?.(
           "STREAM",
@@ -342,7 +383,9 @@ export async function ensureStreamReadiness(
           return { ok: true, response: buildReadyResponse() };
         }
 
-        const reason = "Stream ended before producing a non-ping SSE event";
+        const reason = options.requireProgress
+          ? "Upstream chat stream ended before any model output or terminal event."
+          : "Stream ended before producing a non-ping SSE event";
         options.log?.warn?.(
           "STREAM",
           `${reason} (${options.provider || "provider"}/${options.model || "unknown"})`

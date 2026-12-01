@@ -1330,6 +1330,10 @@ async function handleSingleModelChat(
         return result.response;
       }
 
+      if ("firstProgressTerminal" in result && result.firstProgressTerminal) {
+        return withSelectedConnectionHeader(result.response, credentials?.connectionId);
+      }
+
       const isAntigravityStreamReadinessFailure =
         provider === "antigravity" &&
         (result.errorCode === "STREAM_READINESS_TIMEOUT" ||
@@ -1461,17 +1465,17 @@ async function handleSingleModelChat(
         return withSelectedConnectionHeader(result.response, credentials?.connectionId);
       }
 
-      if (result.errorType === "account_semaphore_capacity" || result.errorType === "provider_window_capacity") {
+      if (
+        result.errorType === "account_semaphore_capacity" ||
+        result.errorType === "provider_window_capacity"
+      ) {
         // Local concurrency pressure is not an upstream quota failure. Prefer another
         // account when possible; pinned combo steps fall through to combo orchestration.
         if (hasForcedConnection) {
           return withSelectedConnectionHeader(result.response, credentials?.connectionId);
         }
 
-        log.warn(
-          "AUTH",
-          `Account ${accountId}... at its capacity limit, trying fallback account`
-        );
+        log.warn("AUTH", `Account ${accountId}... at its capacity limit, trying fallback account`);
         excludedConnectionIds.add(credentials.connectionId);
         lastError = result.error;
         lastStatus = result.status;

@@ -161,6 +161,8 @@ export type ExecuteInput = {
   ) => Promise<void> | void;
   /** When true, skip the intra-URL 429 retry in execute() so the caller handles fallback. */
   skipUpstreamRetry?: boolean;
+  /** The caller owns the attempt budget, so return the first HTTP response. */
+  singleUpstreamAttempt?: boolean;
   /** Delegated Context Editing (Claude only): when enabled, attach the
    * `context_management.clear_tool_uses` strategy so the provider clears stale
    * tool-use blocks server-side. Honored only on the genuine `claude` path. */
@@ -569,6 +571,7 @@ export class BaseExecutor {
       upstreamExtraHeaders,
       clientHeaders,
       skipUpstreamRetry = false,
+      singleUpstreamAttempt = false,
       onCredentialsRefreshed,
       contextEditing,
     } = input;
@@ -1205,6 +1208,9 @@ export class BaseExecutor {
         };
 
         let response = await fetchWithStartTimeout(url, fetchOptions);
+        if (singleUpstreamAttempt) {
+          return { response, url, headers: finalHeaders, transformedBody: serializedBody };
+        }
 
         // Context Editing 400-fallback for Claude-compatible relays.
         if (
@@ -1300,7 +1306,7 @@ export class BaseExecutor {
           log?.warn?.("TIMEOUT", `Fetch timeout after ${this.getTimeoutMs()}ms on ${url}`);
         }
         lastError = err;
-        if (!skipUpstreamRetry && urlIndex + 1 < fallbackCount) {
+        if (!singleUpstreamAttempt && !skipUpstreamRetry && urlIndex + 1 < fallbackCount) {
           log?.debug?.("RETRY", `Error on ${url}, trying fallback ${urlIndex + 1}`);
           continue;
         }

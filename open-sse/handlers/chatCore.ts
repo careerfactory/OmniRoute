@@ -227,6 +227,10 @@ import {
   normalizeExecutorResult,
   executeWithUpstreamStartTimeout,
 } from "./chatCore/upstreamTimeouts.ts";
+import {
+  executeWithFirstProgressRetry,
+  resolveFirstProgressRetry,
+} from "./chatCore/firstProgressRetry.ts";
 import { getModelNormalizeToolCallId, getModelPreserveOpenAIDeveloperRole } from "@/lib/localDb";
 import { getProviderCredentials, extractSessionAffinityKey } from "@/sse/services/auth";
 import { deleteSessionAccountAffinity } from "@/lib/db/sessionAccountAffinity";
@@ -2233,6 +2237,8 @@ export async function handleChatCore({
   const dedupEnabled = shouldDeduplicate(dedupRequestBody);
   const dedupHash = dedupEnabled ? computeRequestHash(dedupRequestBody) : null;
 
+  let firstProgressRetried = false;
+  let firstProgressReady = false;
   const executeProviderRequest = async (modelToCall = effectiveModel, allowDedup = false) => {
     const execute = async () => {
       // Upstream body preparation extracted to chatCore/upstreamBody.ts (#3501 — first internal
@@ -2314,21 +2320,24 @@ export async function handleChatCore({
 
             try {
               trace("pre_rate_limit", { connectionId: attemptConnectionId });
-              const rawExecutorResult = await withRateLimit(
-                provider,
-                attemptConnectionId,
-                modelToCall,
-                async () => {
-                  trace("inside_rate_limit", { connectionId: attemptConnectionId });
-                  providerDispatchTrace?.phase("queue_exit");
-                  updatePendingScope(pendingScope, {
-                    stage: "rate_limit_slot_acquired",
-                  });
-                  return executeWithUpstreamStartTimeout({
+              const progressPolicy =
+                stream && upstreamStream && !isCombo
+                  ? resolveFirstProgressRetry({
+                      apiKeyId: apiKeyInfo?.id,
+                      connectionId: attemptConnectionId,
+                      endpoint: endpointPath,
+                      model: modelToCall,
+                      longRunning: agentGoalPolicy.detected,
+                      body,
+                    })
+                  : null;
+              const dispatch = async (attemptSignal: AbortSignal) =>
+                normalizeExecutorResult(
+                  await executeWithUpstreamStartTimeout({
                     executor,
                     provider,
                     model: modelToCall,
-                    signal: streamController.signal,
+                    signal: attemptSignal,
                     log,
                     execute: (signal) =>
                       runWithCapture(providerRequestCapture, () =>
@@ -2347,14 +2356,47 @@ export async function handleChatCore({
                           ),
                           onCredentialsRefreshed,
                           skipUpstreamRetry,
+                          singleUpstreamAttempt: progressPolicy !== null,
                           contextEditing: { enabled: contextEditingEnabled },
                         })
                       ),
-                  });
-                },
-                streamController.signal
-              );
-              const res = normalizeExecutorResult(rawExecutorResult);
+                  })
+                );
+              const executeAttempt = (
+                attemptSignal: AbortSignal,
+                awaitProgress: (
+                  dispatch: () => Promise<ReturnType<typeof normalizeExecutorResult>>
+                ) => Promise<ReturnType<typeof normalizeExecutorResult>> = (dispatch) => dispatch()
+              ) =>
+                withRateLimit(
+                  provider,
+                  attemptConnectionId,
+                  modelToCall,
+                  () => {
+                    trace("inside_rate_limit", { connectionId: attemptConnectionId });
+                    providerDispatchTrace?.phase("queue_exit");
+                    updatePendingScope(pendingScope, { stage: "rate_limit_slot_acquired" });
+                    return awaitProgress(() => dispatch(attemptSignal));
+                  },
+                  attemptSignal
+                );
+              const guarded = progressPolicy
+                ? await executeWithFirstProgressRetry({
+                    budgets: progressPolicy,
+                    signal: streamController.signal,
+                    execute: executeAttempt,
+                    onRetry: (phase) => {
+                      firstProgressRetried = true;
+                      providerDispatchTrace?.phase("queue_enter");
+                      log?.warn?.(
+                        "FIRST_PROGRESS_RETRY",
+                        `requestId=${traceId} correlationId=${correlationId || "unavailable"} phase=${phase} firstAttemptMs=${progressPolicy.firstAttemptMs} retryMs=${progressPolicy.retryMs}`
+                      );
+                    },
+                  })
+                : null;
+              firstProgressReady = guarded?.streamReady ?? false;
+              const res = guarded?.result ?? (await executeAttempt(streamController.signal));
               trace("post_executor", { status: res?.response?.status });
 
               // Track Gemini RPM + RPD request counts for 429 classification
@@ -2535,7 +2577,7 @@ export async function handleChatCore({
                 const okStatus = res.response.status >= 200 && res.response.status < 300;
                 let streamRecoveryEnabled = false;
                 let continueMidStreamEnabled = false;
-                if (okStatus) {
+                if (okStatus && !firstProgressRetried) {
                   try {
                     // Reuse the request-consolidated settings read (see line ~2076) — no
                     // second DB/cache hit. Default OFF when the setting is absent.
@@ -2881,8 +2923,11 @@ export async function handleChatCore({
         : createErrorResult(HTTP_STATUS.RATE_LIMITED, failureMessage);
       return {
         ...result,
-        errorType: providerWindowLimited ? "provider_window_capacity" : "account_semaphore_capacity",
+        errorType: providerWindowLimited
+          ? "provider_window_capacity"
+          : "account_semaphore_capacity",
         errorCode: error.code,
+        firstProgressTerminal: firstProgressRetried,
       };
     }
     const failureStatus =
@@ -2898,6 +2943,10 @@ export async function handleChatCore({
         ? "Request aborted"
         : formatProviderError(error, provider, model, failureStatus);
     const upstreamErrorCode = getUpstreamErrorIdentifier(error);
+    const firstProgressTerminal =
+      firstProgressRetried ||
+      upstreamErrorCode === "CHAT_FIRST_PROGRESS_TIMEOUT" ||
+      upstreamErrorCode === "CHAT_FIRST_PROGRESS_EOF";
     // Tag our own deadline timeouts (fetch-start TimeoutError / body BodyTimeoutError,
     // both surfaced as a 504) as "upstream_timeout" so the cooldown layer can tell a
     // slow-but-not-failed request apart from a real provider 5xx. (Antigravity already
@@ -2934,7 +2983,7 @@ export async function handleChatCore({
       upstreamErrorCode || (error instanceof Error && error.name ? error.name : "upstream_error")
     );
     console.log(`${COLORS.red}[ERROR] ${failureMessage}${COLORS.reset}`);
-    if (stream && upstreamErrorCode) {
+    if (stream && (upstreamErrorCode || firstProgressTerminal)) {
       const result = createStreamingErrorResult(
         failureStatus,
         failureMessage,
@@ -2945,6 +2994,7 @@ export async function handleChatCore({
         ...result,
         errorType: upstreamErrorType,
         errorCode: upstreamErrorCode,
+        firstProgressTerminal,
       };
     }
     return createErrorResult(
@@ -3002,6 +3052,7 @@ export async function handleChatCore({
     (providerResponse.status === HTTP_STATUS.UNAUTHORIZED ||
       providerResponse.status === HTTP_STATUS.FORBIDDEN ||
       isQwenExpiredError) &&
+    !firstProgressRetried &&
     !hadStreamOptions // Skip refresh if failure may be from stream_options removal, not auth
   ) {
     // Fix A: wrap refreshCredentials in runWithOnPersist so the persist callback
@@ -3339,7 +3390,7 @@ export async function handleChatCore({
     // Before returning a model-unavailable error upstream, try sibling models
     // from the same family. This keeps the request alive on the same account
     // instead of failing the entire combo.
-    if (isModelUnavailableError(statusCode, message)) {
+    if (!firstProgressRetried && isModelUnavailableError(statusCode, message)) {
       const nextModel = getNextFamilyFallback(currentModel, triedModels);
       if (nextModel) {
         triedModels.add(nextModel);
@@ -3422,7 +3473,7 @@ export async function handleChatCore({
           upstreamErrorBody
         );
       }
-    } else if (isContextOverflowError(statusCode, message)) {
+    } else if (!firstProgressRetried && isContextOverflowError(statusCode, message)) {
       const familyCandidates = getModelFamily(currentModel).filter(
         (m) => m !== currentModel && !triedModels.has(m)
       );
@@ -3525,7 +3576,7 @@ export async function handleChatCore({
       // live here re-sent the FAILING provider's credentials to the emergency
       // provider's endpoint (e.g. the OpenAI API key to integrate.api.nvidia.com)
       // — a cross-provider credential leak that also never succeeded upstream.
-      return createErrorResult(
+      const failure = createErrorResult(
         statusCode,
         errMsg,
         retryAfterMs,
@@ -3533,6 +3584,7 @@ export async function handleChatCore({
         upstreamErrorType,
         upstreamErrorBody
       );
+      return { ...failure, firstProgressTerminal: firstProgressRetried };
     }
     // ── End T5 ───────────────────────────────────────────────────────────────
   }
@@ -4099,7 +4151,7 @@ export async function handleChatCore({
   }
 
   const streamReadiness = await ensureStreamReadiness(providerResponse, {
-    timeoutMs: streamReadinessPolicy.timeoutMs,
+    timeoutMs: firstProgressReady ? 0 : streamReadinessPolicy.timeoutMs,
     provider,
     model,
     log,
@@ -4137,6 +4189,7 @@ export async function handleChatCore({
       error: reason,
       errorType: streamReadiness.type,
       errorCode: streamReadiness.code,
+      firstProgressTerminal: firstProgressRetried,
       response: failureResponse,
     };
   }
