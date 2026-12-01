@@ -1390,7 +1390,11 @@ async function handleSingleModelChat(
         return result.response;
       }
 
-      if (result.errorCode === "CHAT_FIRST_PROGRESS_TIMEOUT") {
+      if (
+        result.errorCode === "CHAT_FIRST_PROGRESS_TIMEOUT" &&
+        "firstProgressTerminal" in result &&
+        result.firstProgressTerminal
+      ) {
         runtimeOptions.onFirstProgressTimeout?.();
       }
       if (

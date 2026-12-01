@@ -3063,6 +3063,7 @@ export async function handleChatCore({
       providerResponse.status === HTTP_STATUS.FORBIDDEN ||
       isQwenExpiredError) &&
     !firstProgressRetried &&
+    firstProgressMode !== "fallback" &&
     !hadStreamOptions // Skip refresh if failure may be from stream_options removal, not auth
   ) {
     // Fix A: wrap refreshCredentials in runWithOnPersist so the persist callback
@@ -3400,7 +3401,11 @@ export async function handleChatCore({
     // Before returning a model-unavailable error upstream, try sibling models
     // from the same family. This keeps the request alive on the same account
     // instead of failing the entire combo.
-    if (!firstProgressRetried && isModelUnavailableError(statusCode, message)) {
+    if (
+      firstProgressMode !== "fallback" &&
+      !firstProgressRetried &&
+      isModelUnavailableError(statusCode, message)
+    ) {
       const nextModel = getNextFamilyFallback(currentModel, triedModels);
       if (nextModel) {
         triedModels.add(nextModel);
@@ -3483,7 +3488,11 @@ export async function handleChatCore({
           upstreamErrorBody
         );
       }
-    } else if (!firstProgressRetried && isContextOverflowError(statusCode, message)) {
+    } else if (
+      firstProgressMode !== "fallback" &&
+      !firstProgressRetried &&
+      isContextOverflowError(statusCode, message)
+    ) {
       const familyCandidates = getModelFamily(currentModel).filter(
         (m) => m !== currentModel && !triedModels.has(m)
       );
