@@ -17,9 +17,9 @@ function hasNonEmptyString(value: unknown): boolean {
   return typeof value === "string" && value.length > 0;
 }
 
-function hasUsefulValue(value: unknown): boolean {
+function hasUsefulValue(value: unknown, meaningfulOnly = false): boolean {
   if (hasNonEmptyString(value)) return true;
-  if (Array.isArray(value)) return value.some(hasUsefulValue);
+  if (Array.isArray(value)) return value.some((item) => hasUsefulValue(item, meaningfulOnly));
   if (!isRecord(value)) return false;
 
   for (const key of [
@@ -41,9 +41,14 @@ function hasUsefulValue(value: unknown): boolean {
     "executableCode",
     "codeExecutionResult",
   ]) {
+    if (meaningfulOnly && key === "error") continue;
     const candidate = value[key];
     if (hasNonEmptyString(candidate)) return true;
-    if ((Array.isArray(candidate) || isRecord(candidate)) && hasUsefulValue(candidate)) return true;
+    if (
+      (Array.isArray(candidate) || isRecord(candidate)) &&
+      hasUsefulValue(candidate, meaningfulOnly)
+    )
+      return true;
   }
 
   for (const key of [
@@ -60,7 +65,7 @@ function hasUsefulValue(value: unknown): boolean {
     "candidates",
     "parts",
   ]) {
-    if (hasUsefulValue(value[key])) return true;
+    if (hasUsefulValue(value[key], meaningfulOnly)) return true;
   }
 
   return false;
@@ -116,6 +121,7 @@ type StreamReadinessSignalState = {
   dataLines: string[];
   pendingLine: string;
   requireProgress?: boolean;
+  meaningfulOnly?: boolean;
 };
 
 function resetCurrentEvent(state: StreamReadinessSignalState): void {
@@ -133,10 +139,27 @@ function processStreamReadinessEvent(state: StreamReadinessSignalState): boolean
 
   try {
     const payload = JSON.parse(data);
-    if (!state.requireProgress) return hasNonPingStructuredPayload(payload, eventType);
+    if (!state.requireProgress && !state.meaningfulOnly)
+      return hasNonPingStructuredPayload(payload, eventType);
     if (!isRecord(payload)) return false;
     const payloadType = getPayloadType(payload, eventType);
     if (isPingEventType(payloadType)) return false;
+    if (state.meaningfulOnly) {
+      if (
+        payload.error != null ||
+        /^(?:error|message_stop|response\.(?:completed|incomplete|failed))$/i.test(payloadType)
+      )
+        return false;
+      if (hasUsefulValue(payload, true)) return true;
+      const choices = Array.isArray(payload.choices) ? payload.choices : [];
+      return choices.some((choice) => {
+        if (!isRecord(choice) || !isRecord(choice.delta)) return false;
+        const tools = choice.delta.tool_calls;
+        return (
+          Array.isArray(tools) && tools.some((tool) => isRecord(tool) && hasNonEmptyString(tool.id))
+        );
+      });
+    }
     if (
       [
         "message_stop",
@@ -171,7 +194,7 @@ function processStreamReadinessEvent(state: StreamReadinessSignalState): boolean
       })
     );
   } catch {
-    return data.length > 0;
+    return !state.meaningfulOnly && data.length > 0;
   }
 }
 
@@ -208,6 +231,48 @@ function finishStreamReadinessSignal(state: StreamReadinessSignalState): boolean
   if (state.pendingLine && processStreamReadinessLine(state, state.pendingLine)) return true;
   state.pendingLine = "";
   return processStreamReadinessEvent(state);
+}
+
+export function observeFirstMeaningfulSse(
+  response: Response,
+  onFirstProgress: () => void
+): Response {
+  if (!response.body) return response;
+  let state: StreamReadinessSignalState | null = {
+    currentEvent: "",
+    dataLines: [],
+    pendingLine: "",
+    meaningfulOnly: true,
+  };
+  const decoder = new TextDecoder();
+  const recordProgress = () => {
+    state = null;
+    onFirstProgress();
+  };
+  const body = response.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        if (state && appendStreamReadinessSignal(state, decoder.decode(chunk, { stream: true }))) {
+          recordProgress();
+        }
+        controller.enqueue(chunk);
+      },
+      flush() {
+        if (
+          state &&
+          (appendStreamReadinessSignal(state, decoder.decode()) ||
+            finishStreamReadinessSignal(state))
+        ) {
+          recordProgress();
+        }
+      },
+    })
+  );
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
 }
 
 export function hasStreamReadinessSignal(text: string): boolean {

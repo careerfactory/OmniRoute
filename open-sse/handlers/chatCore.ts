@@ -80,7 +80,7 @@ import {
   COLORS,
   withBodyTimeout,
 } from "../utils/stream.ts";
-import { ensureStreamReadiness } from "../utils/streamReadiness.ts";
+import { ensureStreamReadiness, observeFirstMeaningfulSse } from "../utils/streamReadiness.ts";
 import { resolveSuppressThinkClose, THINKING_MARKER_HEADER } from "../utils/thinkCloseMarker.ts";
 import { resolveStreamReadinessTimeout } from "../utils/streamReadinessPolicy.ts";
 import { resolveAgentGoalPolicy } from "../utils/agentGoalPolicy.ts";
@@ -379,6 +379,7 @@ export async function handleChatCore({
   cachedSettings = null,
   skipUpstreamRetry = false,
   firstProgressMode = "standard",
+  onFirstProgress = undefined as (() => void) | undefined,
   createPiiTransform = null,
   correlationId = null,
   modelPinned = false,
@@ -403,6 +404,7 @@ export async function handleChatCore({
   );
   const isModelScope = () => isModelScopeProvider(provider, credentials?.providerSpecificData);
   const startTime = Date.now();
+  const startedMonotonicMs = clientRawRequest?.requestStartedMonotonicMs ?? performance.now();
   // Per-request trace id + checkpoint helper. Lets us see exactly which await
   // a hung request was sitting on in `[STAGE_TRACE]` log lines. Uses crypto RNG
   // (not Math.random) purely to satisfy CodeQL js/insecure-randomness — this id
@@ -927,8 +929,14 @@ export async function handleChatCore({
   const providerRequestCapture = createPreparedRequestLogger(reqLogger, pendingScope);
   const providerDispatchTrace = noLogEnabled
     ? undefined
-    : createProviderDispatchTrace(apiKeyInfo?.id, correlationId);
+    : createProviderDispatchTrace(apiKeyInfo?.id, correlationId, undefined, { provider, model });
   providerRequestCapture.dispatchTrace = providerDispatchTrace;
+  let streamTtftMs = 0;
+  const observeResponse = (response: Response) => observeFirstMeaningfulSse(response, () => {
+    streamTtftMs = Math.max(1, Math.round(performance.now() - startedMonotonicMs));
+    providerDispatchTrace?.firstProgress(streamTtftMs);
+    onFirstProgress?.();
+  });
   // 0. Log client raw request (before format conversion)
   if (clientRawRequest) {
     reqLogger.logClientRawRequest(
@@ -2395,6 +2403,7 @@ export async function handleChatCore({
                     singleAttempt: firstProgressMode !== "standard",
                     signal: streamController.signal,
                     execute: executeAttempt,
+                    observeResponse,
                     onRetry: (phase) => {
                       firstProgressRetried = true;
                       providerDispatchTrace?.phase("queue_enter");
@@ -4169,6 +4178,7 @@ export async function handleChatCore({
     );
   }
 
+  if (!firstProgressReady) providerResponse = observeResponse(providerResponse);
   const streamReadiness = await ensureStreamReadiness(providerResponse, {
     timeoutMs: firstProgressReady ? 0 : streamReadinessPolicy.timeoutMs,
     provider,
@@ -4246,7 +4256,6 @@ export async function handleChatCore({
     clientPayload,
     error: streamError,
     errorCode: streamErrorCode,
-    ttft,
   }) => {
     const normalizedStreamStatus = streamStatus || 200;
     if (streamCompletionRecorded) return;
@@ -4319,7 +4328,7 @@ export async function handleChatCore({
       model,
       streamStatus: normalizedStreamStatus,
       startTime,
-      ttft,
+      ttft: streamTtftMs,
       streamErrorCode,
       connectionId: streamConnectionId,
       apiKeyInfo,

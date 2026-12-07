@@ -308,7 +308,8 @@ export async function resolvePlaygroundTestKey(request: Request): Promise<string
 
 export async function enforceApiKeyPolicy(
   request: Request,
-  modelStr: string | null
+  modelStr: string | null,
+  { existingRequest = false }: { existingRequest?: boolean } = {}
 ): Promise<ApiKeyPolicyResult> {
   // A real bearer key wins; otherwise an authenticated dashboard playground may
   // test a specific key's policy by id (resolved server-side, secret never sent).
@@ -637,7 +638,8 @@ export async function enforceApiKeyPolicy(
   }
 
   // ── Check 5: Generic Multi-Window Rate Limits ──
-  if (apiKeyInfo.id) {
+  // A provider failover remains part of the already admitted client request.
+  if (!existingRequest && apiKeyInfo.id) {
     const hasCustomRateLimits = Boolean(apiKeyInfo.rateLimits && apiKeyInfo.rateLimits.length > 0);
     const rulesToApply = hasCustomRateLimits
       ? [...(apiKeyInfo.rateLimits as RateLimitRule[])]
@@ -672,7 +674,7 @@ export async function enforceApiKeyPolicy(
   }
 
   // ── Check 6: Soft throttle / slowdown ──
-  if (apiKeyInfo.throttleDelayMs && apiKeyInfo.throttleDelayMs > 0) {
+  if (!existingRequest && apiKeyInfo.throttleDelayMs && apiKeyInfo.throttleDelayMs > 0) {
     await delay(Math.min(apiKeyInfo.throttleDelayMs, 300_000));
   }
 

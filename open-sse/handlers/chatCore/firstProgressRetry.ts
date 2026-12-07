@@ -91,6 +91,7 @@ export async function executeWithFirstProgressRetry<T extends { response: Respon
   signal,
   execute,
   onRetry,
+  observeResponse,
   singleAttempt = false,
 }: {
   budgets: Budgets;
@@ -99,6 +100,7 @@ export async function executeWithFirstProgressRetry<T extends { response: Respon
     signal: AbortSignal,
     awaitProgress: (dispatch: (options: DispatchOptions) => Promise<T>) => Promise<T>
   ) => Promise<T>;
+  observeResponse?: (response: Response) => Response;
   onRetry: (phase: "headers" | "stream") => void;
   singleAttempt?: boolean;
 }): Promise<{ result: T; streamReady: boolean }> {
@@ -159,7 +161,7 @@ export async function executeWithFirstProgressRetry<T extends { response: Respon
         if (!raw.response.ok || !/^text\/event-stream(?:\s*;|$)/i.test(contentType)) return raw;
 
         phase = "stream";
-        const readiness = await ensureStreamReadiness(raw.response, {
+        const readiness = await ensureStreamReadiness(observeResponse?.(raw.response) ?? raw.response, {
           timeoutMs: 0,
           signal: attemptSignal,
           requireProgress: true,

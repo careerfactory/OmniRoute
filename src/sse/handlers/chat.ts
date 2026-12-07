@@ -1,5 +1,9 @@
 import { randomUUID } from "crypto";
 import { resolveChatRequestBody } from "./requestBody";
+import { createOpenRouterRouteCircuit } from "./openRouterRouteCircuit";
+import { resolveFirstProgressRetry } from "@omniroute/open-sse/handlers/chatCore/firstProgressRetry.ts";
+import { resolveAgentGoalPolicy } from "@omniroute/open-sse/utils/agentGoalPolicy.ts";
+
 import { resolveRoutingModel } from "./resolveRoutingModel";
 import {
   getProviderCredentialsWithQuotaPreflight,
@@ -206,6 +210,8 @@ function intersectAllowedConnectionIds(primary: unknown, secondary: unknown): st
 const PROVIDER_BREAKER_FAILURE_STATUSES = new Set([408, 500, 502, 503, 504]);
 const comboPromoteDeps = { updateCombo, info: log.info, warn: log.warn };
 
+const openRouterRouteCircuit = createOpenRouterRouteCircuit();
+
 /**
  * Handle chat completion request
  * Supports: OpenAI, Claude, Gemini, OpenAI Responses API formats
@@ -218,6 +224,7 @@ export async function handleChat(
   correlationId?: string
 ) {
   // Pipeline: Start request telemetry
+  const requestStartedMonotonicMs = performance.now();
   const reqId = correlationId || generateRequestId();
   const telemetry = new RequestTelemetry(reqId);
 
@@ -250,6 +257,8 @@ export async function handleChat(
   if (!clientRawRequest) {
     clientRawRequest = buildClientRawRequest(request, body);
   }
+  clientRawRequest = { ...clientRawRequest, requestStartedMonotonicMs };
+  const admittedPrimary = body.model;
 
   // T01 — Accept-header streaming opt-in (#302 / #5305). A bare `Accept:
   // text/event-stream` with `stream` omitted opts a curl/httpx-style client into
@@ -819,19 +828,50 @@ export async function handleChat(
   }
   telemetry.endPhase();
 
-  // The loopback chat prerouter supplies this marker only after admitting both
-  // published routes for the default public alias. The explicit supplier aliases
-  // never receive it. Keep the second provider inside this same SSE pipeline.
-  const fallbackModel = "or/anthropic/claude-sonnet-4.6";
-  const canFailOver =
-    process.env.OMNIROUTE_CLAUDE_SONNET_PROVIDER_FALLBACK === "1" &&
+  // The loopback prerouter strips caller-supplied markers and forwards an
+  // alternate only when admission has authorized the published route.
+  const admittedAlternate = request.headers.get("x-smartaipack-openrouter-fallback");
+  const generalizedRouting = process.env.OMNIROUTE_OPENROUTER_ROUTE_FALLBACK === "1";
+  const legacyClaude =
+    (generalizedRouting || process.env.OMNIROUTE_CLAUDE_SONNET_PROVIDER_FALLBACK === "1") &&
     request.headers.get("x-smartaipack-claude-fallback") === "1" &&
+    resolvedModelStr === "chat/claude-sonnet-4-6";
+  const fallbackModel =
+    generalizedRouting && admittedAlternate && /^or\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,190}$/.test(admittedAlternate)
+      ? admittedAlternate
+      : legacyClaude ? "or/anthropic/claude-sonnet-4.6" : null;
+  const primaryModel = fallbackModel &&
     url.pathname === "/v1/chat/completions" &&
-    resolvedModelStr === "chat/claude-sonnet-4-6" &&
+    resolvedModelStr === admittedPrimary &&
+    !resolvedModelStr.startsWith("or/") &&
     body.stream === true &&
-    Boolean(apiKeyInfo?.id) &&
-    !requestedConnectionId;
+    apiKeyInfo?.id &&
+    !requestedConnectionId
+      ? await getModelInfo(resolvedModelStr)
+      : null;
+  const budget = primaryModel?.provider && primaryModel?.model
+    ? resolveFirstProgressRetry({
+        endpoint: url.pathname,
+        provider: primaryModel.provider,
+        model: primaryModel.model,
+        longRunning: resolveAgentGoalPolicy(body, clientRawRequest.headers).detected,
+        body,
+      })
+    : null;
+  const shortRequest = budget !== null && budget.firstAttemptMs === budget.retryMs;
+  const fallbackPolicy = fallbackModel && budget && (shortRequest || legacyClaude)
+    ? await enforceApiKeyPolicy(request, fallbackModel, { existingRequest: true })
+    : null;
+  const canFailOver = Boolean(
+    fallbackPolicy && !fallbackPolicy.rejection && fallbackPolicy.apiKeyInfo?.id === apiKeyInfo?.id
+  );
+  // Long requests retain their usual provider and startup budget. They cannot
+  // create or consume a short-request recovery probe.
+  const useCircuit = canFailOver && generalizedRouting && shortRequest;
+  const settleCircuit = useCircuit ? openRouterRouteCircuit.begin(resolvedModelStr) : undefined;
+  const bypassPrimary = settleCircuit === null;
   let firstAttemptTimedOut = false;
+  let primaryMadeProgress = false;
   const requestOptions = {
     sessionId,
     sessionAffinityKey,
@@ -839,62 +879,67 @@ export async function handleChat(
     forcedConnectionId: requestedConnectionId,
     correlationId: reqId,
   };
-  let response = await handleSingleModelChat(
-    body,
-    resolvedModelStr,
-    clientRawRequest,
-    request,
-    null,
-    apiKeyInfo,
-    telemetry,
-    canFailOver
-      ? {
-          ...requestOptions,
-          firstProgressMode: "primary",
-          onFirstProgressTimeout: () => {
-            firstAttemptTimedOut = true;
-          },
-        }
-      : requestOptions
-  );
-  if (firstAttemptTimedOut && !request.signal.aborted) {
-    const fallbackPolicy = await enforceApiKeyPolicy(request, fallbackModel);
-    if (
-      !fallbackPolicy.rejection &&
-      fallbackPolicy.apiKeyInfo?.id === apiKeyInfo?.id &&
-      !request.signal.aborted
-    ) {
-      await response.body?.cancel().catch(() => {});
-      const fallbackBody = { ...body, model: fallbackModel };
-      log.warn("CLAUDE_PROVIDER_FALLBACK", `correlationId=${reqId} chat to or`);
-      const attempt = new AbortController();
-      const retryMs = Math.min(
-        30_000,
-        Number(process.env.OMNIROUTE_CHAT_FIRST_PROGRESS_TIMEOUT_MS)
+  let response: Response | undefined;
+  if (!bypassPrimary) {
+    try {
+      response = await handleSingleModelChat(
+        body,
+        resolvedModelStr,
+        clientRawRequest,
+        request,
+        null,
+        apiKeyInfo,
+        telemetry,
+        canFailOver
+          ? {
+              ...requestOptions,
+              firstProgressMode: "primary",
+              onFirstProgressTimeout: () => {
+                firstAttemptTimedOut = true;
+              },
+              onFirstProgress: () => {
+                primaryMadeProgress = true;
+              },
+            }
+          : requestOptions
       );
-      const timer = setTimeout(
-        () => attempt.abort(new DOMException("Fallback deadline exceeded", "TimeoutError")),
-        retryMs
-      );
-      try {
-        response = await handleSingleModelChat(
-          fallbackBody,
-          fallbackModel,
-          {
-            ...buildClientRawRequest(request, fallbackBody),
-            signal: AbortSignal.any([request.signal, attempt.signal]),
-          },
-          request,
-          null,
-          fallbackPolicy.apiKeyInfo,
-          telemetry,
-          { ...requestOptions, firstProgressMode: "fallback", emergencyFallbackTried: true }
-        );
-      } finally {
-        clearTimeout(timer);
-      }
+    } finally {
+      settleCircuit?.(request.signal.aborted
+        ? "neutral"
+        : firstAttemptTimedOut ? "timeout" : primaryMadeProgress ? "progress" : "neutral");
     }
   }
+  if ((bypassPrimary || firstAttemptTimedOut) &&
+      !request.signal.aborted && fallbackModel && budget && canFailOver) {
+    await response?.body?.cancel().catch(() => {});
+    const fallbackBody = { ...body, model: fallbackModel };
+    log.warn(legacyClaude && !generalizedRouting ? "CLAUDE_PROVIDER_FALLBACK" : "OPENROUTER_ROUTE_FALLBACK",
+      `correlationId=${reqId} primary=${resolvedModelStr} alternate=${fallbackModel} reason=${bypassPrimary ? "circuit_open" : "first_progress_timeout"}`);
+    const attempt = new AbortController();
+    const timer = setTimeout(
+      () => attempt.abort(new DOMException("Fallback deadline exceeded", "TimeoutError")),
+      budget.retryMs
+    );
+    try {
+      response = await handleSingleModelChat(
+        fallbackBody,
+        fallbackModel,
+        {
+          ...buildClientRawRequest(request, fallbackBody),
+          requestStartedMonotonicMs,
+          signal: AbortSignal.any([request.signal, attempt.signal]),
+        },
+        request,
+        null,
+        fallbackPolicy?.apiKeyInfo ?? apiKeyInfo,
+        telemetry,
+        { ...requestOptions, firstProgressMode: "fallback", emergencyFallbackTried: true }
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  response ??= errorResponse(499, "Client closed request");
   recordTelemetry(telemetry);
   return withCorrelationId(withSessionHeader(response, sessionId), reqId);
 }
@@ -936,6 +981,7 @@ async function handleSingleModelChat(
     skipUpstreamRetry?: boolean;
     firstProgressMode?: "standard" | "primary" | "fallback";
     onFirstProgressTimeout?: () => void;
+    onFirstProgress?: () => void;
     allowRateLimitedConnection?: boolean;
     preselectedCredentials?: any;
     cachedSettings?: any;
@@ -1349,6 +1395,7 @@ async function handleSingleModelChat(
         cachedSettings: runtimeOptions.cachedSettings,
         skipUpstreamRetry: runtimeOptions.skipUpstreamRetry ?? false,
         firstProgressMode: runtimeOptions.firstProgressMode,
+        onFirstProgress: runtimeOptions.onFirstProgress,
         correlationId: runtimeOptions?.correlationId ?? null,
         modelPinned: runtimeOptions?.modelPinned ?? false,
       });

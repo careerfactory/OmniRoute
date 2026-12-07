@@ -5,6 +5,7 @@ import {
   ensureStreamReadiness,
   hasStreamReadinessSignal,
   hasUsefulStreamContent,
+  observeFirstMeaningfulSse,
 } from "../../open-sse/utils/streamReadiness.ts";
 
 const encoder = new TextEncoder();
@@ -609,4 +610,42 @@ test("hasUsefulStreamContent detects thinking[] and reasoning_details (#2520)", 
     ),
     true
   );
+});
+
+test("observes first meaningful SSE exactly once without changing the bytes", async () => {
+  const prefix = [
+    ": ping\n\n",
+    'data: {"choices":[{"delta":{"role":"assistant","content":""}}]}\n\n',
+    'data: {"usage":{"completion_tokens":123},"choices":[]}\n\n',
+  ];
+  const suffix = 'data: {"choices":[{"delta":{"content":"subsequent text"}}]}\n\n';
+  for (const event of [
+    'data: {"choices":[{"delta":{"content":"first text"}}]}\n\n',
+    'data: {"choices":[{"delta":{"reasoning_content":"first reasoning"}}]}\n\n',
+    'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_1"}]}}]}\n\n',
+    'event: content_block_delta\ndata: {"delta":{"type":"thinking_delta","thinking":"first reasoning"}}\n\n',
+  ]) {
+    let times = 0;
+    const chunks = [...prefix, event.slice(0, 23), event.slice(23), suffix];
+    const response = observeFirstMeaningfulSse(
+      new Response(streamFromChunks(chunks)),
+      () => times++
+    );
+    const reader = response.body!.getReader();
+    let received = "";
+    for (let index = 0; index < chunks.length; index++) {
+      received += new TextDecoder().decode((await reader.read()).value);
+      assert.equal(times, index > prefix.length ? 1 : 0);
+    }
+    assert.equal((await reader.read()).done, true);
+    assert.equal(received, chunks.join(""));
+  }
+
+  let times = 0;
+  const terminal = [...prefix, 'data: {"error":{"message":"failed"}}\n\n', "data: [DONE]\n\n"].join(
+    ""
+  );
+  const response = observeFirstMeaningfulSse(new Response(terminal), () => times++);
+  assert.equal(await response.text(), terminal);
+  assert.equal(times, 0);
 });

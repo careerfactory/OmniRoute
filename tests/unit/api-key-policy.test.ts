@@ -643,3 +643,34 @@ test("enforceApiKeyPolicy enforces request-per-minute limits and returns success
   assert.equal(second.rejection.status, 429);
   assert.match(await readErrorMessage(second.rejection), /Request limit exceeded/);
 });
+
+test("internal provider fallback rechecks access without counting a second client request", async () => {
+  const key = await createKeyWithPolicy({
+    maxRequestsPerMinute: 1,
+    allowedModels: ["openai/gpt-4.1", "or/openai/gpt-4.1"],
+  });
+  const policy = await loadPolicy("provider-fallback");
+  const request = makePolicyRequest(key.key);
+
+  assert.equal((await policy.enforceApiKeyPolicy(request, "openai/gpt-4.1")).rejection, null);
+  assert.equal(
+    (
+      await policy.enforceApiKeyPolicy(request, "or/openai/gpt-4.1", {
+        existingRequest: true,
+      })
+    ).rejection,
+    null
+  );
+  assert.equal(
+    (
+      await policy.enforceApiKeyPolicy(request, "anthropic/claude-sonnet-4.6", {
+        existingRequest: true,
+      })
+    ).rejection?.status,
+    403
+  );
+  assert.equal(
+    (await policy.enforceApiKeyPolicy(request, "openai/gpt-4.1")).rejection?.status,
+    429
+  );
+});
