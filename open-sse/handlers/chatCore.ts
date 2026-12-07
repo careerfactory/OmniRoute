@@ -4327,7 +4327,7 @@ export async function handleChatCore({
       provider,
       model,
       streamStatus: normalizedStreamStatus,
-      startTime,
+      latencyMs: Math.round(performance.now() - startedMonotonicMs),
       ttft: streamTtftMs,
       streamErrorCode,
       connectionId: streamConnectionId,

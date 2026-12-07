@@ -6,8 +6,7 @@
  * completed streaming response — the fire-and-forget `saveRequestUsage` row and the per-api-key
  * billable-token counter (only on a 200 stream). Side-effect only (no handler state is mutated,
  * nothing is returned); best-effort, every write swallows its own errors. The per-request context
- * is threaded via `ctx` so the call site stays byte-identical; behaviour is unchanged. The
- * compression usage-receipt attach stays in the handler (it is a handler-bound closure).
+ * uses a common monotonic start for end-to-end latency and SSE time to first output.
  */
 
 import { saveRequestUsage } from "@/lib/usageDb";
@@ -19,7 +18,7 @@ export type RecordStreamingUsageStatsContext = {
   provider: string | null | undefined;
   model: string | null | undefined;
   streamStatus: number;
-  startTime: number;
+  latencyMs: number;
   ttft: number;
   streamErrorCode: string | null | undefined;
   connectionId: string | null | undefined;
@@ -31,14 +30,14 @@ export type RecordStreamingUsageStatsContext = {
 };
 
 function persistStreamingUsageRow(usage: object, ctx: RecordStreamingUsageStatsContext): void {
-  const { provider, model, streamStatus, startTime, ttft, streamErrorCode } = ctx;
+  const { provider, model, streamStatus, latencyMs, ttft, streamErrorCode } = ctx;
   saveRequestUsage({
     provider: provider || "unknown",
     model: model || "unknown",
     tokens: usage,
     status: String(streamStatus),
     success: streamStatus === 200,
-    latencyMs: Date.now() - startTime,
+    latencyMs,
     timeToFirstTokenMs: ttft,
     errorCode: streamStatus === 200 ? null : streamErrorCode || String(streamStatus),
     timestamp: new Date().toISOString(),

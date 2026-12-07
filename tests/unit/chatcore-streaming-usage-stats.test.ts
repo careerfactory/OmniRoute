@@ -22,7 +22,7 @@ function baseCtx(overrides: Record<string, unknown> = {}) {
     provider: "openai",
     model: "gpt-x",
     streamStatus: 200,
-    startTime: Date.now() - 50,
+    latencyMs: 50,
     ttft: 12,
     streamErrorCode: null,
     connectionId: "conn-1",
@@ -81,12 +81,14 @@ test("200 stream persists a success row with ttft and status 200", async () => {
     success: boolean;
     status: string;
     timeToFirstTokenMs: number;
+    latencyMs: number;
     tokens: { input: number; output: number };
   };
   assert.equal(row.model, "gpt-stream");
   assert.equal(row.success, true);
   assert.equal(row.status, "200");
   assert.equal(row.timeToFirstTokenMs, 12);
+  assert.equal(row.latencyMs, 50);
   assert.equal(row.tokens.input, 20);
   assert.equal(row.tokens.output, 9);
 });
