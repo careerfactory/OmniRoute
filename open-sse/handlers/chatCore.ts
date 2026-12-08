@@ -3940,7 +3940,13 @@ export async function handleChatCore({
       });
     }
 
-    const legacyCostEstimate = applyClientUsage(translatedResponse, body, clientResponseFormat);
+    const hasProviderUsage = usage && typeof usage === "object";
+    const legacyCostEstimate = applyClientUsage(
+      translatedResponse,
+      body,
+      clientResponseFormat,
+      !hasProviderUsage
+    );
 
     if (memoryOwnerId && memorySettings?.enabled && memorySettings.maxTokens > 0) {
       const requestMemoryText = extractMemoryTextFromRequestBody(body as Record<string, unknown>);
@@ -3990,7 +3996,7 @@ export async function handleChatCore({
     translatedResponse = postCallGuardrails.response;
 
     const responseUsage =
-      (usage && typeof usage === "object" ? usage : null) ||
+      (hasProviderUsage ? usage : null) ||
       legacyCostEstimate ||
       (translatedResponse?.usage && typeof translatedResponse.usage === "object"
         ? translatedResponse.usage

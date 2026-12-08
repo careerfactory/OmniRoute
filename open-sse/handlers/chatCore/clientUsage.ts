@@ -12,16 +12,21 @@ type ResponseLike =
   | null
   | undefined;
 
-/** Normalize the public usage and return the legacy cost fallback if estimated. */
-export function applyClientUsage(response: ResponseLike, body: unknown, format: string) {
+/** Normalize public usage and preserve the cost fallback when requested. */
+export function applyClientUsage(
+  response: ResponseLike,
+  body: unknown,
+  format: string,
+  needsCostFallback: boolean
+) {
   if (!response) return null;
-  if (response.usage) {
-    response.usage = filterUsageForFormat(response.usage, format);
-    return null;
-  }
-
-  const contentLength = JSON.stringify(response.choices?.[0]?.message?.content || "").length;
-  const estimated = estimateClientUsage(body, contentLength, format);
-  response.usage = filterUsageForFormat(estimated, format);
-  return filterUsageForFormat(addBufferToUsage(estimated), format);
+  const usage =
+    response.usage ??
+    estimateClientUsage(
+      body,
+      JSON.stringify(response.choices?.[0]?.message?.content || "").length,
+      format
+    );
+  response.usage = filterUsageForFormat(usage, format);
+  return needsCostFallback ? filterUsageForFormat(addBufferToUsage(usage), format) : null;
 }
