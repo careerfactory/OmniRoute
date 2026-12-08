@@ -99,6 +99,7 @@ async function invokeChatCore({
   apiKeyInfo = null,
   userAgent = "unit-test",
   responseFactory,
+  idempotencyKey,
 } = {}) {
   const originalFetch = globalThis.fetch;
   const calls = [];
@@ -134,7 +135,11 @@ async function invokeChatCore({
       clientRawRequest: {
         endpoint,
         body: structuredClone(body),
-        headers: new Headers({ accept, "user-agent": userAgent }),
+        headers: new Headers({
+          accept,
+          "user-agent": userAgent,
+          ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}),
+        }),
       },
       apiKeyInfo,
       userAgent,
@@ -827,4 +832,321 @@ test("chatCore request memory extraction for responses input ignores assistant i
   assert.equal(memories.length, 1);
   assert.match(memories[0].content, /tea/i);
   assert.doesNotMatch(memories[0].content, /coffee/i);
+});
+
+const countedUsage = {
+  prompt_tokens: 258,
+  completion_tokens: 1,
+  total_tokens: 259,
+  prompt_tokens_details: { cached_tokens: 128 },
+  completion_tokens_details: { reasoning_tokens: 1 },
+};
+const publicUsageRequest = {
+  model: "gpt-4o",
+  messages: [{ role: "user", content: "Reply with OK." }],
+};
+
+test("GPT-4o JSON exposes provider usage, including cache and reasoning", async () => {
+  const { result } = await invokeChatCore({
+    body: { ...publicUsageRequest, stream: false },
+    model: "gpt-4o",
+    responseFactory: () =>
+      Response.json({
+        id: "chatcmpl-counted",
+        object: "chat.completion",
+        model: "gpt-4o",
+        choices: [
+          { index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" },
+        ],
+        usage: countedUsage,
+      }),
+  });
+  assert.equal(result.response.status, 200);
+  assert.deepEqual((await result.response.json()).usage, countedUsage);
+});
+
+function gpt4oStream(placement: "finish" | "separate" | "missing") {
+  const chunk = { id: "chatcmpl-counted-sse", object: "chat.completion.chunk", model: "gpt-4o" };
+  const events = [
+    {
+      ...chunk,
+      choices: [{ index: 0, delta: { role: "assistant", content: "OK" }, finish_reason: null }],
+    },
+    {
+      ...chunk,
+      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      usage: placement === "finish" ? countedUsage : null,
+    },
+  ];
+  if (placement === "separate") events.push({ ...chunk, choices: [], usage: countedUsage });
+  return new Response(
+    events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n",
+    {
+      headers: { "content-type": "text/event-stream" },
+    }
+  );
+}
+
+function chatChunks(text: string) {
+  return text
+    .split("\n")
+    .filter((line) => line.startsWith("data: {"))
+    .map((line) => JSON.parse(line.slice(6)));
+}
+
+for (const includeUsage of [false, true]) {
+  for (const placement of ["finish", "separate", "missing"] as const) {
+    test(`GPT-4o SSE usage ${placement}, include_usage=${includeUsage}`, async () => {
+      const before = core
+        .getDbInstance()
+        .prepare("SELECT COUNT(*) AS count FROM call_logs")
+        .get().count;
+      const { result } = await invokeChatCore({
+        body: {
+          ...publicUsageRequest,
+          stream: true,
+          ...(includeUsage ? { stream_options: { include_usage: true } } : {}),
+        },
+        model: "gpt-4o",
+        accept: "text/event-stream",
+        responseFactory: () => gpt4oStream(placement),
+      });
+      assert.equal(result.response.status, 200);
+      const text = await result.response.text();
+      assert.equal(text.match(/data: \[DONE\]/g)?.length, 1);
+      assert.ok(text.trimEnd().endsWith("data: [DONE]"));
+      const chunks = chatChunks(text);
+      assert.equal(
+        chunks.filter((event) => event.choices?.[0]?.finish_reason === "stop").length,
+        1
+      );
+      const rows = core
+        .getDbInstance()
+        .prepare("SELECT * FROM call_logs ORDER BY rowid DESC LIMIT 1")
+        .all();
+      const after = core
+        .getDbInstance()
+        .prepare("SELECT COUNT(*) AS count FROM call_logs")
+        .get().count;
+      assert.equal(after, before + 1, "one call log for billing");
+      assert.equal(rows[0].model, "gpt-4o");
+      const usageEvents = chunks.filter((event) => event.usage);
+      assert.equal(usageEvents.length, 1);
+      if (placement === "missing") {
+        const usage = usageEvents[0].usage;
+        assert.equal(usage.estimated, true);
+        assert.equal(usage.completion_tokens, 1);
+        assert.equal(usage.total_tokens, usage.prompt_tokens + usage.completion_tokens);
+        assert.equal(usage.prompt_tokens, 86);
+        assert.equal(rows[0].tokens_in, 2086);
+        assert.equal(rows[0].tokens_out, 1);
+      } else {
+        assert.deepEqual(usageEvents[0].usage, countedUsage);
+        assert.equal(rows[0].tokens_in, 258);
+        assert.equal(rows[0].tokens_out, 1);
+        assert.equal(rows[0].tokens_cache_read, 128);
+        assert.equal(rows[0].tokens_reasoning, 1);
+      }
+    });
+  }
+}
+
+for (const [endpoint, expected] of [
+  ["/v1/messages", { input_tokens: 258, output_tokens: 1 }],
+  ["/v1/responses", { input_tokens: 258, output_tokens: 1 }],
+] as const) {
+  test(`${endpoint} JSON exposes unbuffered GPT-4o usage`, async () => {
+    const { result } = await invokeChatCore({
+      body:
+        endpoint === "/v1/messages"
+          ? { ...publicUsageRequest, max_tokens: 10, stream: false }
+          : { model: "gpt-4o", input: "Reply with OK.", stream: false },
+      model: "gpt-4o",
+      endpoint,
+      responseFactory: () =>
+        Response.json({
+          id: "chatcmpl-counted",
+          object: "chat.completion",
+          model: "gpt-4o",
+          choices: [
+            { index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" },
+          ],
+          usage: countedUsage,
+        }),
+    });
+    assert.equal(result.response.status, 200);
+    const usage = (await result.response.json()).usage;
+    assert.equal(usage.input_tokens, expected.input_tokens);
+    assert.equal(usage.output_tokens, expected.output_tokens);
+  });
+}
+
+test("/v1/messages translated SSE uses upstream input size for Claude Code", async () => {
+  const { result } = await invokeChatCore({
+    body: { ...publicUsageRequest, max_tokens: 10, stream: true },
+    model: "gpt-4o",
+    endpoint: "/v1/messages",
+    accept: "text/event-stream",
+    userAgent: "claude-cli/test",
+    responseFactory: () => gpt4oStream("finish"),
+  });
+  assert.equal(result.response.status, 200);
+  const events = chatChunks(await result.response.text());
+  const usage = events.find((event) => event.type === "message_delta")?.usage;
+  assert.equal(usage.input_tokens, 130);
+  assert.equal(usage.cache_read_input_tokens, 128);
+  assert.equal(usage.output_tokens, 1);
+});
+
+for (const replay of ["idempotency", "semantic cache"]) {
+  test(`GPT-4o returns public usage without a second upstream call on ${replay}`, async () => {
+    const before = core
+      .getDbInstance()
+      .prepare("SELECT COUNT(*) AS count FROM call_logs WHERE cache_source = 'upstream'")
+      .get().count;
+    const options = {
+      model: "gpt-4o",
+      body: {
+        ...publicUsageRequest,
+        messages: [{ role: "user", content: `Reply with OK for the ${replay} test.` }],
+        stream: false,
+        temperature: 0,
+      },
+      ...(replay === "idempotency" ? { idempotencyKey: "retry-gpt4o-usage" } : {}),
+      responseFactory: () =>
+        Response.json({
+          id: "chatcmpl-replay",
+          object: "chat.completion",
+          model: "gpt-4o",
+          choices: [
+            { index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" },
+          ],
+          usage: countedUsage,
+        }),
+    };
+    const first = await invokeChatCore(options);
+    const firstBody = await first.result.response.json();
+    assert.deepEqual(firstBody.usage, countedUsage);
+    assert.equal(first.calls.length, 1);
+    const retry = await invokeChatCore(options);
+    assert.equal(retry.calls.length, 0);
+    assert.deepEqual(await retry.result.response.json(), firstBody);
+    const after = core
+      .getDbInstance()
+      .prepare("SELECT COUNT(*) AS count FROM call_logs WHERE cache_source = 'upstream'")
+      .get().count;
+    assert.equal(after, before + 1);
+    if (replay === "idempotency") {
+      assert.equal(retry.result.response.headers.get("x-omniroute-idempotent"), "true");
+    } else {
+      assert.equal(retry.result.response.headers.get("x-omniroute-cache-hit"), "true");
+    }
+  });
+}
+
+test("GPT-4o semantic cache replays the public SSE estimate", async () => {
+  const options = {
+    model: "gpt-4o",
+    body: {
+      ...publicUsageRequest,
+      messages: [{ role: "user", content: "Cache a streaming response with no upstream usage." }],
+      stream: true,
+      stream_options: { include_usage: true },
+      temperature: 0,
+    },
+    accept: "text/event-stream",
+    responseFactory: () => gpt4oStream("missing"),
+  };
+  const first = await invokeChatCore(options);
+  const firstUsage = chatChunks(await first.result.response.text()).find(
+    (chunk) => chunk.usage
+  ).usage;
+  assert.equal(firstUsage.estimated, true);
+  assert.ok(firstUsage.prompt_tokens < 2000);
+  const retry = await invokeChatCore(options);
+  assert.equal(retry.calls.length, 0);
+  assert.equal(retry.result.response.headers.get("x-omniroute-cache-hit"), "true");
+  const cachedUsage = chatChunks(await retry.result.response.text()).find(
+    (chunk) => chunk.usage
+  ).usage;
+  assert.deepEqual(cachedUsage, firstUsage);
+});
+
+test("Cursor returns its estimate without changing the recorded input tokens", async (t) => {
+  const { buildCursorUsage, newStreamCtx } = await import("../../open-sse/executors/cursor.ts");
+  const { getExecutor } = await import("../../open-sse/executors/index.ts");
+  const cursorModel = "composer-2";
+  const context = newStreamCtx(cursorModel, () => {});
+  context.totalText = "OK";
+  const upstreamUsage = buildCursorUsage(context, publicUsageRequest);
+  const publicInput = upstreamUsage.prompt_tokens - 2000;
+  assert.ok(publicInput > 0);
+  for (const stream of [false, true]) {
+    const responseFactory = () => {
+      const chunk = {
+        id: "chatcmpl-cursor-usage",
+        object: "chat.completion.chunk",
+        model: cursorModel,
+      };
+      if (!stream)
+        return Response.json({
+          ...chunk,
+          object: "chat.completion",
+          choices: [
+            { index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" },
+          ],
+          usage: upstreamUsage,
+        });
+      const events = [
+        {
+          ...chunk,
+          choices: [{ index: 0, delta: { role: "assistant", content: "OK" }, finish_reason: null }],
+        },
+        { ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+        { ...chunk, choices: [], usage: upstreamUsage },
+      ];
+      return new Response(
+        events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n",
+        {
+          headers: { "content-type": "text/event-stream" },
+        }
+      );
+    };
+    const mock = t.mock.method(getExecutor("cursor"), "execute", async ({ body }) => ({
+      response: responseFactory(),
+      url: "https://test.invalid/cursor",
+      headers: {},
+      transformedBody: body,
+    }));
+    const { result } = await invokeChatCore({
+      provider: "cursor",
+      model: cursorModel,
+      body: { ...publicUsageRequest, model: cursorModel, stream },
+      accept: stream ? "text/event-stream" : "application/json",
+    });
+    mock.mock.restore();
+    assert.equal(result.response.status, 200);
+    const usageItems = stream
+      ? chatChunks(await result.response.text()).filter((item) => item.usage)
+      : [await result.response.json()];
+    assert.deepEqual(
+      usageItems.map(({ usage }) => usage),
+      [
+        {
+          prompt_tokens: publicInput,
+          completion_tokens: 1,
+          total_tokens: publicInput + 1,
+          estimated: true,
+        },
+      ]
+    );
+    const row = core
+      .getDbInstance()
+      .prepare(
+        "SELECT tokens_in, tokens_out FROM call_logs WHERE provider = 'cursor' ORDER BY rowid DESC LIMIT 1"
+      )
+      .get();
+    assert.equal(row.tokens_in, upstreamUsage.prompt_tokens);
+    assert.equal(row.tokens_out, 1);
+  }
 });

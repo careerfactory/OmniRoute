@@ -9,7 +9,7 @@ import {
   shouldDefaultAllowClassifier,
   buildDefaultAllowClaudeMessage,
 } from "./chatCore/claudeClassifierCompat.ts";
-import { applyClientUsageBuffer } from "./chatCore/clientUsageBuffer.ts";
+import { applyClientUsage } from "./chatCore/clientUsage.ts";
 import { buildPostCallGuardrailContext } from "./chatCore/postCallGuardrailContext.ts";
 import { storeSemanticCacheResponse } from "./chatCore/semanticCacheStore.ts";
 import { buildNonStreamingResponseHeaders } from "./chatCore/nonStreamingResponseHeaders.ts";
@@ -85,9 +85,9 @@ import { resolveSuppressThinkClose, THINKING_MARKER_HEADER } from "../utils/thin
 import { resolveStreamReadinessTimeout } from "../utils/streamReadinessPolicy.ts";
 import { resolveAgentGoalPolicy } from "../utils/agentGoalPolicy.ts";
 import { createStreamController } from "../utils/streamHandler.ts";
+import { getCursorClientUsage } from "../utils/usageTracking.ts";
 import * as streamFailure from "../utils/streamFailureFinalization.ts";
 import { createSseHeartbeatTransform, shapeForClientFormat } from "../utils/sseHeartbeat.ts";
-import { addBufferToUsage, filterUsageForFormat, estimateUsage } from "../utils/usageTracking.ts";
 import {
   refreshWithRetry,
   isUnrecoverableRefreshError,
@@ -932,11 +932,12 @@ export async function handleChatCore({
     : createProviderDispatchTrace(apiKeyInfo?.id, correlationId, undefined, { provider, model });
   providerRequestCapture.dispatchTrace = providerDispatchTrace;
   let streamTtftMs = 0;
-  const observeResponse = (response: Response) => observeFirstMeaningfulSse(response, () => {
-    streamTtftMs = Math.max(1, Math.round(performance.now() - startedMonotonicMs));
-    providerDispatchTrace?.firstProgress(streamTtftMs);
-    onFirstProgress?.();
-  });
+  const observeResponse = (response: Response) =>
+    observeFirstMeaningfulSse(response, () => {
+      streamTtftMs = Math.max(1, Math.round(performance.now() - startedMonotonicMs));
+      providerDispatchTrace?.firstProgress(streamTtftMs);
+      onFirstProgress?.();
+    });
   // 0. Log client raw request (before format conversion)
   if (clientRawRequest) {
     reqLogger.logClientRawRequest(
@@ -3872,14 +3873,18 @@ export async function handleChatCore({
 
     // Translate response to client's expected format (usually OpenAI)
     // Pass toolNameMap so Claude OAuth proxy_ prefix is stripped in tool_use blocks (#605)
+    const cursorClientUsage = getCursorClientUsage(provider, responseBody?.usage);
+    const clientPayload = cursorClientUsage
+      ? { ...responseBody, usage: cursorClientUsage }
+      : responseBody;
     let translatedResponse = needsTranslation(responsePayloadFormat, clientResponseFormat)
       ? translateNonStreamingResponse(
-          responseBody,
+          clientPayload,
           responsePayloadFormat,
           clientResponseFormat,
           responseToolNameMap
         )
-      : responseBody;
+      : clientPayload;
     const memoryExtractionResponse = translatedResponse;
 
     // T26: Strip markdown code blocks if provider format is Claude
@@ -3935,7 +3940,7 @@ export async function handleChatCore({
       });
     }
 
-    applyClientUsageBuffer(translatedResponse, body, clientResponseFormat);
+    const legacyCostEstimate = applyClientUsage(translatedResponse, body, clientResponseFormat);
 
     if (memoryOwnerId && memorySettings?.enabled && memorySettings.maxTokens > 0) {
       const requestMemoryText = extractMemoryTextFromRequestBody(body as Record<string, unknown>);
@@ -3986,6 +3991,7 @@ export async function handleChatCore({
 
     const responseUsage =
       (usage && typeof usage === "object" ? usage : null) ||
+      legacyCostEstimate ||
       (translatedResponse?.usage && typeof translatedResponse.usage === "object"
         ? translatedResponse.usage
         : null);
@@ -4252,6 +4258,7 @@ export async function handleChatCore({
     status: streamStatus,
     usage: streamUsage,
     responseBody: streamResponseBody,
+    clientUsage,
     providerPayload,
     clientPayload,
     error: streamError,
@@ -4401,7 +4408,10 @@ export async function handleChatCore({
     storeStreamingSemanticCacheResponse({
       enabled: semanticCacheEnabled,
       streamStatus,
-      streamResponseBody,
+      streamResponseBody:
+        clientUsage && streamResponseBody
+          ? { ...streamResponseBody, usage: clientUsage }
+          : streamResponseBody,
       body,
       headers: clientRawRequest?.headers,
       model,

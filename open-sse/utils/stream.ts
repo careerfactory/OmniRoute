@@ -4,7 +4,9 @@ import { trackPendingRequest, appendRequestLog } from "@/lib/usageDb";
 import {
   extractUsage,
   hasValidUsage,
+  getCursorClientUsage,
   estimateUsage,
+  estimateClientUsage,
   logUsage,
   addBufferToUsage,
   filterUsageForFormat,
@@ -97,6 +99,7 @@ type StreamLogger = {
 type StreamCompletePayload = {
   status: number;
   usage: unknown;
+  clientUsage?: Record<string, unknown> | null;
   /** Minimal response body for call log (streaming: usage + note; non-streaming not used) */
   responseBody?: unknown;
   providerPayload?: unknown;
@@ -663,6 +666,8 @@ export function createSSEStream(options: StreamOptions = {}) {
 
   let buffer = "";
   let usage: UsageTokenRecord | null = null;
+  let openAIUsageChunkIdentity: Record<string, unknown> | null = null;
+  let clientChatUsage: Record<string, unknown> | null = null;
   /** Passthrough (OpenAI CC shape): saw tool_calls in stream before finish_reason */
   let passthroughHasToolCalls = false;
   /** Passthrough: accumulate tool_calls deltas for call log responseBody */
@@ -906,35 +911,84 @@ export function createSSEStream(options: StreamOptions = {}) {
     controller.error(markPendingRequestCleared(new Error(msg)));
   };
 
+  function noteOpenAIUsageChunk(item: Record<string, unknown>) {
+    if (!Array.isArray(item.choices)) return;
+    const { id, object, created, model } = item;
+    openAIUsageChunkIdentity = { id, object, created, model };
+    if (hasValidUsage(item.usage)) clientChatUsage = asRecord(item.usage);
+  }
+
+  function emitMissingOpenAIUsage(controller: TransformStreamDefaultController) {
+    if (
+      !expectsOpenAIUsageOnlyChunk ||
+      clientChatUsage ||
+      !openAIUsageChunkIdentity ||
+      totalContentLength === 0
+    )
+      return;
+    const item = {
+      ...openAIUsageChunkIdentity,
+      choices: [],
+      usage: estimateClientUsage(body, totalContentLength, FORMATS.OPENAI),
+    };
+    const output = formatSSE(item, FORMATS.OPENAI);
+    clientPayloadCollector.push(item);
+    reqLogger?.appendConvertedChunk?.(output);
+    controller.enqueue(encoder.encode(output));
+    clientChatUsage = item.usage;
+  }
+
   const emitTranslatedClientItem = (
     controller: TransformStreamDefaultController,
     item: Record<string, unknown>
   ) => {
     let itemSanitized: Record<string, unknown> = item;
     const isResponsesEvent = typeof item?.event === "string" && item.event.startsWith("response.");
-    if (sourceFormat === FORMATS.OPENAI && !isResponsesEvent) {
-      itemSanitized = sanitizeStreamingChunk(itemSanitized) as Record<string, unknown>;
+    const isOpenAIItem = sourceFormat === FORMATS.OPENAI && !isResponsesEvent;
+    if (isOpenAIItem) {
+      const cursorUsage = getCursorClientUsage(provider, item.usage);
+      const clientItem = cursorUsage ? { ...item, usage: cursorUsage } : item;
+      itemSanitized = sanitizeStreamingChunk(clientItem) as Record<string, unknown>;
     }
 
-    if (!hasValuableContent(itemSanitized, sourceFormat)) {
+    const isUsageOnlyChunk =
+      isOpenAIItem &&
+      Array.isArray(itemSanitized.choices) &&
+      itemSanitized.choices.length === 0 &&
+      hasValidUsage(itemSanitized.usage);
+    if (!isUsageOnlyChunk && !hasValuableContent(itemSanitized, sourceFormat)) {
       return;
     }
 
     const isFinishChunk =
       itemSanitized.type === "message_delta" || itemSanitized.choices?.[0]?.finish_reason;
-    if (
-      state?.finishReason &&
-      isFinishChunk &&
-      !hasValidUsage(itemSanitized.usage) &&
-      totalContentLength > 0
-    ) {
-      const estimated = estimateUsage(body, totalContentLength, sourceFormat);
-      itemSanitized.usage = filterUsageForFormat(estimated, sourceFormat);
-      state.usage = estimated;
-    } else if (state?.finishReason && isFinishChunk && state.usage) {
-      const buffered = addBufferToUsage(state.usage);
-      itemSanitized.usage = filterUsageForFormat(buffered, sourceFormat);
+    if (state?.finishReason && isFinishChunk) {
+      const itemUsage = itemSanitized.usage;
+      const recordedUsage = state.usage;
+      const hasItemUsage = hasValidUsage(itemUsage);
+      // Preserve the previous accounting fallback even when the translated
+      // finish item did not carry upstream counters.
+      const estimated =
+        !hasItemUsage && totalContentLength > 0
+          ? estimateClientUsage(body, totalContentLength, sourceFormat)
+          : null;
+      if (estimated) state.usage = addBufferToUsage(estimated);
+      if (sourceFormat === FORMATS.OPENAI || sourceFormat === FORMATS.CLAUDE) {
+        if (hasItemUsage || hasValidUsage(recordedUsage)) {
+          itemSanitized.usage = filterUsageForFormat(
+            hasItemUsage ? itemUsage : recordedUsage,
+            sourceFormat
+          );
+        } else if (!(sourceFormat === FORMATS.OPENAI && expectsOpenAIUsageOnlyChunk) && estimated) {
+          itemSanitized.usage = filterUsageForFormat(estimated, sourceFormat);
+        }
+      } else if (estimated) {
+        itemSanitized.usage = filterUsageForFormat(state.usage, sourceFormat);
+      } else if (state.usage) {
+        itemSanitized.usage = filterUsageForFormat(addBufferToUsage(state.usage), sourceFormat);
+      }
     }
+    if (sourceFormat === FORMATS.OPENAI) noteOpenAIUsageChunk(itemSanitized);
 
     if (
       sourceFormat === FORMATS.CLAUDE &&
@@ -1667,6 +1721,9 @@ export function createSSEStream(options: StreamOptions = {}) {
                         }
                       }
                       usage = emptyChoicesUsage;
+                      const cursorClientUsage = getCursorClientUsage(provider, parsed.usage);
+                      if (cursorClientUsage) parsed.usage = cursorClientUsage;
+                      noteOpenAIUsageChunk(parsed);
                       output = `data: ${JSON.stringify(parsed)}\n\n`;
                       injectedUsage = true;
                       clientPayload = parsed;
@@ -1865,16 +1922,20 @@ export function createSSEStream(options: StreamOptions = {}) {
                   if (
                     isFinishChunk &&
                     !hasValidUsage(parsed.usage) &&
-                    !expectsOpenAIUsageOnlyChunk
+                    !expectsOpenAIUsageOnlyChunk &&
+                    provider !== "cursor" &&
+                    provider !== "cu"
                   ) {
-                    const estimated = estimateUsage(body, totalContentLength, FORMATS.OPENAI);
+                    const estimated = estimateClientUsage(body, totalContentLength, FORMATS.OPENAI);
                     parsed.usage = filterUsageForFormat(estimated, FORMATS.OPENAI);
                     output = `data: ${JSON.stringify(parsed)}\n\n`;
-                    usage = estimated;
+                    usage = addBufferToUsage(estimated);
                     injectedUsage = true;
                   } else if (isFinishChunk && usage) {
-                    const buffered = addBufferToUsage(usage);
-                    parsed.usage = filterUsageForFormat(buffered, FORMATS.OPENAI);
+                    parsed.usage = filterUsageForFormat(
+                      hasValidUsage(parsed.usage) ? parsed.usage : usage,
+                      FORMATS.OPENAI
+                    );
                     output = `data: ${JSON.stringify(parsed)}\n\n`;
                     injectedUsage = true;
                   } else if (textualToolCallConverted) {
@@ -1890,6 +1951,7 @@ export function createSSEStream(options: StreamOptions = {}) {
                     output = `data: ${JSON.stringify(parsed)}\n\n`;
                     injectedUsage = true;
                   }
+                  noteOpenAIUsageChunk(parsed);
                 }
 
                 clientPayload = parsed;
@@ -2179,6 +2241,12 @@ export function createSSEStream(options: StreamOptions = {}) {
               setUsage: (value: unknown) => {
                 usage = value as UsageTokenRecord;
               },
+              onOpenAIChunk: (payload: JsonRecord) => {
+                const cursorClientUsage = getCursorClientUsage(provider, payload.usage);
+                if (cursorClientUsage) payload.usage = cursorClientUsage;
+                noteOpenAIUsageChunk(payload);
+                return cursorClientUsage !== null;
+              },
               addTotalContentLength: (value: number) => {
                 totalContentLength += value;
               },
@@ -2269,8 +2337,7 @@ export function createSSEStream(options: StreamOptions = {}) {
                     if (Array.isArray(flushedParsed.choices)) {
                       for (const choice of flushedParsed.choices as JsonRecord[]) {
                         const tcs = (choice as JsonRecord | undefined)?.delta as
-                          | JsonRecord
-                          | undefined;
+                          JsonRecord | undefined;
                         if (Array.isArray(tcs?.tool_calls)) {
                           for (const tc of tcs.tool_calls as JsonRecord[]) {
                             if (tc?.id != null && typeof tc.id !== "string") {
@@ -2374,6 +2441,7 @@ export function createSSEStream(options: StreamOptions = {}) {
               }).catch(() => {});
             }
             if (!doneSent) {
+              emitMissingOpenAIUsage(controller);
               await emitFinalSseMetadata(controller, usage);
               doneSent = true;
               if (shouldEmitDoneTerminator) {
@@ -2451,6 +2519,7 @@ export function createSSEStream(options: StreamOptions = {}) {
                 onComplete({
                   status: 200,
                   usage,
+                  clientUsage: clientChatUsage,
                   responseBody,
                   providerPayload: providerPayloadCollector.build(
                     buildStreamSummaryFromEvents(
@@ -2609,6 +2678,7 @@ export function createSSEStream(options: StreamOptions = {}) {
 
           // Send [DONE] (only if not already sent during transform)
           if (!doneSent) {
+            if (sourceFormat === FORMATS.OPENAI) emitMissingOpenAIUsage(controller);
             await emitFinalSseMetadata(controller, state?.usage as Record<string, unknown> | null);
             doneSent = true;
             if (shouldEmitDoneTerminator) {
@@ -2644,17 +2714,15 @@ export function createSSEStream(options: StreamOptions = {}) {
               let content = (state?.accumulatedContent ?? "").trim() || "";
               const normalizedToolCalls: ToolCall[] = state?.toolCalls?.size
                 ? [...state.toolCalls.values()]
-                    .map(
-                      (tc: Record<string, unknown>): ToolCall => ({
-                        id: tc.id != null ? String(tc.id) : null,
-                        index: (tc.index as number) ?? (tc.blockIndex as number) ?? 0,
-                        type: (tc.type as string) ?? "function",
-                        function: (tc.function as ToolCall["function"]) ?? {
-                          name: (tc.name as string) ?? "",
-                          arguments: "",
-                        },
-                      })
-                    )
+                    .map((tc: Record<string, unknown>): ToolCall => ({
+                      id: tc.id != null ? String(tc.id) : null,
+                      index: (tc.index as number) ?? (tc.blockIndex as number) ?? 0,
+                      type: (tc.type as string) ?? "function",
+                      function: (tc.function as ToolCall["function"]) ?? {
+                        name: (tc.name as string) ?? "",
+                        arguments: "",
+                      },
+                    }))
                     .sort((a, b) => a.index - b.index)
                 : [];
               const textualToolCall = parseTextualToolCallFromContent(content);
@@ -2697,6 +2765,7 @@ export function createSSEStream(options: StreamOptions = {}) {
               onComplete({
                 status: 200,
                 usage: state?.usage,
+                clientUsage: clientChatUsage,
                 responseBody,
                 providerPayload: providerPayloadCollector.build(
                   buildStreamSummaryFromEvents(

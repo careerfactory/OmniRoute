@@ -29,6 +29,7 @@ const ALLOWED_USAGE_FIELDS = new Set([
   "total_tokens",
   "prompt_tokens_details",
   "completion_tokens_details",
+  "estimated",
 ]);
 const ALLOWED_RESPONSES_USAGE_FIELDS = new Set([
   "input_tokens",

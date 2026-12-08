@@ -147,6 +147,22 @@ export function addBufferToUsage(usage) {
   return result;
 }
 
+// Cursor builds its own OpenAI payload before the shared response handlers.
+export function getCursorClientUsage(
+  provider: string | null,
+  usage: unknown
+): Record<string, unknown> | null {
+  if ((provider !== "cursor" && provider !== "cu") || !usage || typeof usage !== "object")
+    return null;
+  const { _cursor_prompt_token_buffer: buffer, ...counts } = usage as Record<string, unknown>;
+  if (typeof buffer !== "number") return null;
+  return {
+    ...counts,
+    prompt_tokens: Number(counts.prompt_tokens) - buffer,
+    total_tokens: Number(counts.total_tokens) - buffer,
+  };
+}
+
 export function filterUsageForFormat(usage, targetFormat) {
   if (!usage || typeof usage !== "object") return usage;
 
@@ -505,32 +521,36 @@ export function estimateOutputTokens(contentLength) {
  * @param {string} targetFormat - Target format from FORMATS
  */
 export function formatUsage(inputTokens, outputTokens, targetFormat) {
-  // Claude format uses input_tokens/output_tokens
-  if (targetFormat === FORMATS.CLAUDE) {
-    return addBufferToUsage({
-      input_tokens: inputTokens,
-      output_tokens: outputTokens,
-      estimated: true,
-    });
-  }
+  return addBufferToUsage(formatEstimatedUsage(inputTokens, outputTokens, targetFormat));
+}
 
-  // Default: OpenAI format (works for openai, gemini, responses, etc.)
-  return addBufferToUsage({
+function formatEstimatedUsage(inputTokens: number, outputTokens: number, targetFormat: string) {
+  if (targetFormat === FORMATS.CLAUDE) {
+    return { input_tokens: inputTokens, output_tokens: outputTokens, estimated: true };
+  }
+  return {
     prompt_tokens: inputTokens,
     completion_tokens: outputTokens,
     total_tokens: inputTokens + outputTokens,
     estimated: true,
-  });
+  };
 }
 
-/**
- * Estimate full usage when provider doesn't return it
- * @param {object} body - Request body for input token estimation
- * @param {number} contentLength - Content length for output token estimation
- * @param {string} targetFormat - Target format from FORMATS constant
- */
+export function estimateClientUsage(
+  body: unknown,
+  contentLength: number,
+  targetFormat = FORMATS.OPENAI
+) {
+  return formatEstimatedUsage(
+    estimateInputTokens(body),
+    estimateOutputTokens(contentLength),
+    targetFormat
+  );
+}
+
+/** Preserve the legacy estimate used by the call log and cost accounting. */
 export function estimateUsage(body, contentLength, targetFormat = FORMATS.OPENAI) {
-  return formatUsage(estimateInputTokens(body), estimateOutputTokens(contentLength), targetFormat);
+  return addBufferToUsage(estimateClientUsage(body, contentLength, targetFormat));
 }
 
 /**
