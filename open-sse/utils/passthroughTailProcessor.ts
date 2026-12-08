@@ -32,6 +32,7 @@ export type PassthroughTailProcessorContext = {
   pushClientPayload: (payload: unknown) => void;
   setPassthroughResponsesId: (value: string) => void;
   setUsage: (value: unknown) => void;
+  onOpenAIChunk: (payload: JsonRecord) => boolean;
   addTotalContentLength: (value: number) => void;
   appendPassthroughContent: (value: string) => void;
   appendPassthroughReasoning: (value: string) => void;
@@ -288,6 +289,9 @@ export function processBufferedPassthroughLine(
       output = handleResponsesTailPayload(parsed, output, context);
     } else if (!isClaude) {
       handleOpenAiTailPayload(parsed, context);
+      if (context.onOpenAIChunk(parsed)) {
+        output = `data: ${JSON.stringify(parsed)}\n\n`;
+      }
     }
 
     context.pushClientPayload(parsed);

@@ -351,7 +351,8 @@ export function buildCursorUsage(ctx: StreamCtx, body: { messages?: ChatMessage[
       reasoning_tokens: estimateOutputTokens(ctx.thinkingText.length),
     };
   }
-  return addBufferToUsage(usage);
+  const buffered = addBufferToUsage(usage);
+  return { ...buffered, _cursor_prompt_token_buffer: buffered.prompt_tokens - promptTokens };
 }
 
 function emitUsage(ctx: StreamCtx, body: { messages?: ChatMessage[] }) {
