@@ -1,3 +1,4 @@
+import { confirmedOverflow, contextErrorFields } from "../services/requestContext.ts";
 import { translateResponse, initState } from "../translator/index.ts";
 import { FORMATS } from "../translator/formats.ts";
 import { trackPendingRequest, appendRequestLog } from "@/lib/usageDb";
@@ -129,6 +130,7 @@ type StreamOptions = {
    * streams before forwarding (#6199). When omitted, falls back to the
    * `RESPONSES_PASSTHROUGH_DROP_COMMENTARY` feature flag (default on).
    */
+  contextCompression?: boolean;
   dropResponsesCommentary?: boolean;
   provider?: string | null;
   reqLogger?: StreamLogger | null;
@@ -762,6 +764,38 @@ export function createSSEStream(options: StreamOptions = {}) {
   let lastChunkTime = Date.now();
   let idleTimer: ReturnType<typeof setInterval> | null = null;
   let streamTimedOut = false;
+  let contextFailed = false;
+  // A committed event stream cannot change HTTP status. End with one native
+  // error frame and record failure instead of synthesizing a successful finish.
+  function emitContextFailure(payload: unknown, controller: TransformStreamDefaultController) {
+    const record = asRecord(payload);
+    const err = asRecord(record.error ?? asRecord(record.response).error);
+    if (!err.message && !err.code) return false;
+    const status = Number(
+      err.status ?? err.status_code ?? (typeof err.code === "number" ? err.code : 400)
+    );
+    if (!confirmedOverflow(status, String(err.message ?? ""), err.code)) return false;
+    const error = contextErrorFields(
+      !!options.contextCompression,
+      clientExpectsResponsesStream ? "input" : "messages"
+    );
+    const claude = (clientResponseFormat ?? sourceFormat) === FORMATS.CLAUDE;
+    const event = clientExpectsResponsesStream
+      ? { type: "error", ...error }
+      : claude
+        ? { type: "error", error }
+        : { error };
+    const output =
+      (claude || clientExpectsResponsesStream ? "event: error\n" : "") +
+      "data: " +
+      JSON.stringify(event) +
+      "\n\n";
+    contextFailed = true;
+    clearIdleTimer();
+    controller.enqueue(encoder.encode(output));
+    if (onFailure?.({ status: 400, ...error }) !== true) clearPendingRequestFromStream();
+    return true;
+  }
   const claudeEmptyResponseLifecycle = createClaudeEmptyResponseLifecycle();
   const passthroughEventPrefix = createSSEEventPrefixBuffer();
   const multilineSseDataLineNormalizer = createSSEDataLineNormalizer();
@@ -1196,7 +1230,7 @@ export function createSSEStream(options: StreamOptions = {}) {
       },
 
       transform(chunk, controller) {
-        if (streamTimedOut) return;
+        if (streamTimedOut || contextFailed) return;
         lastChunkTime = Date.now();
         const text = decoder.decode(chunk, { stream: true });
         buffer += text;
@@ -1271,6 +1305,9 @@ export function createSSEStream(options: StreamOptions = {}) {
                   eventType: passthroughEventPrefix.eventType(),
                 })
               : null;
+
+            if (parsedPassthroughData && emitContextFailure(parsedPassthroughData, controller))
+              return;
 
             // #5786 — drop replayed Responses-API events (a re-sent event carrying an
             // already-seen sequence_number) so their deltas are not forwarded twice.
@@ -2010,6 +2047,7 @@ export function createSSEStream(options: StreamOptions = {}) {
 
           const parsed = parseSSELine(trimmed);
           if (!parsed) continue;
+          if (emitContextFailure(parsed, controller)) return;
 
           // #5786 — drop replayed Responses-API events (identical/lower sequence_number
           // re-sent on an upstream reconnect) so their deltas are not glued twice into
@@ -2198,7 +2236,7 @@ export function createSSEStream(options: StreamOptions = {}) {
         if (idleTimer) {
           clearIdleTimer();
         }
-        if (streamTimedOut) {
+        if (streamTimedOut || contextFailed) {
           return;
         }
         try {
@@ -2812,7 +2850,8 @@ export function createSSETransformStreamWithLogger(
   apiKeyInfo: unknown = null,
   onFailure: ((payload: StreamFailurePayload) => void | Promise<void>) | null = null,
   copilotCompatibleReasoning = false,
-  suppressThinkClose = false
+  suppressThinkClose = false,
+  contextCompression = false
 ) {
   return createSSEStream({
     mode: STREAM_MODE.TRANSLATE,
@@ -2829,6 +2868,7 @@ export function createSSETransformStreamWithLogger(
     onFailure,
     copilotCompatibleReasoning,
     suppressThinkClose,
+    contextCompression,
   });
 }
 
@@ -2842,7 +2882,8 @@ export function createPassthroughStreamWithLogger(
   onComplete: ((payload: StreamCompletePayload) => void) | null = null,
   apiKeyInfo: unknown = null,
   onFailure: ((payload: StreamFailurePayload) => void | Promise<void>) | null = null,
-  clientResponseFormat: string | null = null
+  clientResponseFormat: string | null = null,
+  contextCompression = false
 ) {
   return createSSEStream({
     mode: STREAM_MODE.PASSTHROUGH,
@@ -2856,5 +2897,6 @@ export function createPassthroughStreamWithLogger(
     onComplete,
     onFailure,
     clientResponseFormat,
+    contextCompression,
   });
 }

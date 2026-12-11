@@ -376,6 +376,26 @@ function convertClaudeMessage(msg, preserveCacheControl = false) {
           break;
         }
 
+        case "document": {
+          const source = block.source;
+          if (source?.type === "text") parts.push({ type: "text", text: source.data });
+          else if (source) {
+            const file =
+              source.type === "file"
+                ? { file_id: source.file_id }
+                : {
+                    file_data:
+                      source.type === "url"
+                        ? source.url
+                        : `data:${source.media_type};base64,${source.data}`,
+                  };
+            parts.push({
+              type: "file",
+              file: { ...file, ...(block.title ? { filename: block.title } : {}) },
+            });
+          }
+          break;
+        }
         case "image":
           if (block.source?.type === "base64") {
             parts.push({
@@ -411,9 +431,7 @@ function convertClaudeMessage(msg, preserveCacheControl = false) {
             function: {
               name: block.name,
               arguments:
-                typeof block.input === "string"
-                  ? block.input
-                  : JSON.stringify(block.input || {}),
+                typeof block.input === "string" ? block.input : JSON.stringify(block.input || {}),
             },
           });
           break;

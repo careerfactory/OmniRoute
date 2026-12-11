@@ -56,6 +56,12 @@ export function estimateTokens(text: string | object | null | undefined): number
   return Math.ceil(str.length / CHARS_PER_TOKEN);
 }
 
+// A provider-wide guess or family-name heuristic is useful for ranking but
+// cannot establish overflow. Unknown windows must be checked by the provider.
+export function getKnownContextWindow(provider: string, model: string): number | null {
+  return getEnvOverride(provider) ?? getModelContextLimit(provider, model);
+}
+
 /**
  * Get token limit for a provider/model combination
  * Priority: Env override > models.dev DB > Registry defaultContextLength > DEFAULT_LIMITS

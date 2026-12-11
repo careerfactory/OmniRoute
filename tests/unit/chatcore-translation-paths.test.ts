@@ -2034,7 +2034,26 @@ test("chatCore falls back to the next family model when the requested model is u
   assert.equal(payload.choices[0].message.content, "family fallback ok");
 });
 
-test("chatCore falls back to a larger-context sibling when the request overflows context", async () => {
+test("public context overflow returns the machine code without a silent model change", async () => {
+  const { calls, result } = await invokeChatCore({
+    provider: "openai",
+    model: "gpt-5",
+    body: {
+      model: "gpt-5",
+      stream: false,
+      messages: [{ role: "user", content: "recover from context overflow" }],
+    },
+    responseFactory() {
+      return Response.json({ error: { message: "maximum context exceeded" } }, { status: 400 });
+    },
+  });
+  assert.equal(result.success, false);
+  assert.equal(result.response.status, 400);
+  assert.equal(calls.length, 1);
+  assert.equal((await result.response.json()).error.code, "context_length_exceeded");
+});
+
+test("internal chatCore falls back to a larger-context sibling when the request overflows context", async () => {
   saveModelsDevCapabilities({
     unknown: {
       "gpt-5": capabilityEntry(128_000),
@@ -2044,6 +2063,7 @@ test("chatCore falls back to a larger-context sibling when the request overflows
   });
 
   const { calls, result } = await invokeChatCore({
+    endpoint: "/internal/chat",
     provider: "openai",
     model: "gpt-5",
     body: {

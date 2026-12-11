@@ -3,6 +3,7 @@ import {
   mergeClientAnthropicBeta,
   normalizeAnthropicHeaderVariants,
 } from "../config/anthropicHeaders.ts";
+import { upstreamPlugins } from "../services/requestContext.ts";
 import { applyContextEditingToBody } from "../config/contextEditing.ts";
 import { findOffendingField, stripGroqUnsupportedFields } from "../config/providerFieldStrips.ts";
 import { applyFingerprint, isCliCompatEnabled } from "../config/cliFingerprints.ts";
@@ -168,6 +169,7 @@ export type ExecuteInput = {
   /** Delegated Context Editing (Claude only): when enabled, attach the
    * `context_management.clear_tool_uses` strategy so the provider clears stale
    * tool-use blocks server-side. Honored only on the genuine `claude` path. */
+  clientPlugins?: unknown[];
   contextEditing?: { enabled: boolean } | null;
 };
 
@@ -1156,6 +1158,13 @@ export class BaseExecutor {
           );
         }
 
+        if (this.provider === "openrouter" || /^https:\/\/openrouter\.ai(?::443)?\//i.test(url)) {
+          transformedBody = upstreamPlugins(
+            transformedBody as Record<string, unknown>,
+            input.clientPlugins ?? (body as Record<string, unknown>).plugins,
+            true
+          ) as typeof transformedBody;
+        }
         let bodyString = JSON.stringify(transformedBody);
 
         const shouldFingerprint =

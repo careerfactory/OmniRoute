@@ -1,3 +1,4 @@
+import { readContextPolicy, contextFailure } from "@omniroute/open-sse/services/requestContext.ts";
 import { randomUUID } from "crypto";
 import { resolveChatRequestBody } from "./requestBody";
 import { createOpenRouterRouteCircuit } from "./openRouterRouteCircuit";
@@ -238,6 +239,12 @@ export async function handleChat(
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
   }
 
+  const contextPolicy = readContextPolicy(body?.plugins);
+  if (contextPolicy.invalid) {
+    return contextFailure(false, "plugins", new URL(request.url).pathname.endsWith("/messages"))
+      .response;
+  }
+
   // Early guard: an explicitly empty `messages` array is invalid for every
   // upstream (Anthropic/OpenAI both reject "at least one message is required").
   // Forwarding it produced a confusing raw upstream 400/502; reject it here with
@@ -257,7 +264,7 @@ export async function handleChat(
   if (!clientRawRequest) {
     clientRawRequest = buildClientRawRequest(request, body);
   }
-  clientRawRequest = { ...clientRawRequest, requestStartedMonotonicMs };
+  clientRawRequest = { ...clientRawRequest, requestStartedMonotonicMs, contextPolicy };
   const admittedPrimary = body.model;
 
   // T01 — Accept-header streaming opt-in (#302 / #5305). A bare `Accept:
@@ -745,7 +752,7 @@ export async function handleChat(
         }),
       isModelAvailable: checkModelAvailable,
       log,
-      settings,
+      settings: { ...settings, requestContextPolicy: true },
       allCombos,
       apiKeyAllowedConnections: apiKeyInfo?.allowedConnections ?? null,
       relayOptions,
@@ -837,10 +844,15 @@ export async function handleChat(
     request.headers.get("x-smartaipack-claude-fallback") === "1" &&
     resolvedModelStr === "chat/claude-sonnet-4-6";
   const fallbackModel =
-    generalizedRouting && admittedAlternate && /^or\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,190}$/.test(admittedAlternate)
+    generalizedRouting &&
+    admittedAlternate &&
+    /^or\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,190}$/.test(admittedAlternate)
       ? admittedAlternate
-      : legacyClaude ? "or/anthropic/claude-sonnet-4.6" : null;
-  const primaryModel = fallbackModel &&
+      : legacyClaude
+        ? "or/anthropic/claude-sonnet-4.6"
+        : null;
+  const primaryModel =
+    fallbackModel &&
     url.pathname === "/v1/chat/completions" &&
     resolvedModelStr === admittedPrimary &&
     !resolvedModelStr.startsWith("or/") &&
@@ -849,19 +861,21 @@ export async function handleChat(
     !requestedConnectionId
       ? await getModelInfo(resolvedModelStr)
       : null;
-  const budget = primaryModel?.provider && primaryModel?.model
-    ? resolveFirstProgressRetry({
-        endpoint: url.pathname,
-        provider: primaryModel.provider,
-        model: primaryModel.model,
-        longRunning: resolveAgentGoalPolicy(body, clientRawRequest.headers).detected,
-        body,
-      })
-    : null;
+  const budget =
+    primaryModel?.provider && primaryModel?.model
+      ? resolveFirstProgressRetry({
+          endpoint: url.pathname,
+          provider: primaryModel.provider,
+          model: primaryModel.model,
+          longRunning: resolveAgentGoalPolicy(body, clientRawRequest.headers).detected,
+          body,
+        })
+      : null;
   const shortRequest = budget !== null && budget.firstAttemptMs === budget.retryMs;
-  const fallbackPolicy = fallbackModel && budget && (shortRequest || legacyClaude)
-    ? await enforceApiKeyPolicy(request, fallbackModel, { existingRequest: true })
-    : null;
+  const fallbackPolicy =
+    fallbackModel && budget && (shortRequest || legacyClaude)
+      ? await enforceApiKeyPolicy(request, fallbackModel, { existingRequest: true })
+      : null;
   const canFailOver = Boolean(
     fallbackPolicy && !fallbackPolicy.rejection && fallbackPolicy.apiKeyInfo?.id === apiKeyInfo?.id
   );
@@ -904,17 +918,32 @@ export async function handleChat(
           : requestOptions
       );
     } finally {
-      settleCircuit?.(request.signal.aborted
-        ? "neutral"
-        : firstAttemptTimedOut ? "timeout" : primaryMadeProgress ? "progress" : "neutral");
+      settleCircuit?.(
+        request.signal.aborted
+          ? "neutral"
+          : firstAttemptTimedOut
+            ? "timeout"
+            : primaryMadeProgress
+              ? "progress"
+              : "neutral"
+      );
     }
   }
-  if ((bypassPrimary || firstAttemptTimedOut) &&
-      !request.signal.aborted && fallbackModel && budget && canFailOver) {
+  if (
+    (bypassPrimary || firstAttemptTimedOut) &&
+    !request.signal.aborted &&
+    fallbackModel &&
+    budget &&
+    canFailOver
+  ) {
     await response?.body?.cancel().catch(() => {});
     const fallbackBody = { ...body, model: fallbackModel };
-    log.warn(legacyClaude && !generalizedRouting ? "CLAUDE_PROVIDER_FALLBACK" : "OPENROUTER_ROUTE_FALLBACK",
-      `correlationId=${reqId} primary=${resolvedModelStr} alternate=${fallbackModel} reason=${bypassPrimary ? "circuit_open" : "first_progress_timeout"}`);
+    log.warn(
+      legacyClaude && !generalizedRouting
+        ? "CLAUDE_PROVIDER_FALLBACK"
+        : "OPENROUTER_ROUTE_FALLBACK",
+      `correlationId=${reqId} primary=${resolvedModelStr} alternate=${fallbackModel} reason=${bypassPrimary ? "circuit_open" : "first_progress_timeout"}`
+    );
     const attempt = new AbortController();
     const timer = setTimeout(
       () => attempt.abort(new DOMException("Fallback deadline exceeded", "TimeoutError")),
@@ -926,6 +955,7 @@ export async function handleChat(
         fallbackModel,
         {
           ...buildClientRawRequest(request, fallbackBody),
+          contextPolicy,
           requestStartedMonotonicMs,
           signal: AbortSignal.any([request.signal, attempt.signal]),
         },
@@ -1052,7 +1082,7 @@ async function handleSingleModelChat(
         ),
       isModelAvailable: async () => true,
       log,
-      settings: {},
+      settings: { requestContextPolicy: true },
       allCombos: [],
       relayOptions: undefined,
       signal: request?.signal ?? null,
@@ -1437,6 +1467,7 @@ async function handleSingleModelChat(
         return result.response;
       }
 
+      if (result.errorCode === "context_length_exceeded") return result.response;
       if (
         result.errorCode === "CHAT_FIRST_PROGRESS_TIMEOUT" &&
         "firstProgressTerminal" in result &&

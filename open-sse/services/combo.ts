@@ -1471,6 +1471,7 @@ export async function handleComboChat({
 
           // Proactive Context Compression for fallbacks (Zero-Latency optimization)
           if (
+            !settings?.requestContextPolicy &&
             zeroLatencyOptimizationsEnabled &&
             i > 0 &&
             config.fallbackCompressionMode &&
@@ -2922,7 +2923,10 @@ async function handleRoundRobinCombo({
           resilienceSettings.providerCooldown.enabled &&
           provider &&
           provider !== "unknown" &&
-          !(result.status === 500 && hasPerModelQuota(provider, parseModel(modelStr).model || modelStr))
+          !(
+            result.status === 500 &&
+            hasPerModelQuota(provider, parseModel(modelStr).model || modelStr)
+          )
         ) {
           recordProviderCooldown(
             provider,
