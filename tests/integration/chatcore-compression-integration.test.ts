@@ -80,7 +80,7 @@ test("chatCore integration: compressContext called proactively when context exce
   const connectionId = connection.id;
 
   // Mock fetch to capture the request
-  let capturedBody: any = null;
+  let capturedBody: { messages: { role: string; content: string }[] } | null = null;
   globalThis.fetch = async (url: string | URL | Request, init?: RequestInit) => {
     if (init?.body) {
       capturedBody = JSON.parse(init.body as string);
@@ -273,7 +273,7 @@ test("chatCore integration: compressContext NOT called when context is below 85%
   const connectionId = connection.id;
 
   // Mock fetch to capture the request
-  let capturedBody: any = null;
+  let capturedBody: { messages: { role: string; content: string }[] } | null = null;
   globalThis.fetch = async (url: string | URL | Request, init?: RequestInit) => {
     if (init?.body) {
       capturedBody = JSON.parse(init.body as string);
@@ -355,7 +355,7 @@ test("chatCore integration: compression preserves message structure", async () =
   const connectionId = connection.id;
 
   // Mock fetch to capture the request
-  let capturedBody: any = null;
+  let capturedBody: { messages: { role: string; content: string }[] } | null = null;
   globalThis.fetch = async (url: string | URL | Request, init?: RequestInit) => {
     if (init?.body) {
       capturedBody = JSON.parse(init.body as string);
@@ -398,7 +398,7 @@ test("chatCore integration: compression preserves message structure", async () =
     assert.ok(Array.isArray(capturedBody.messages), "Messages should remain an array");
     assert.ok(capturedBody.messages.length > 0, "Messages should not be empty");
 
-    const hasSystem = capturedBody.messages.some((m: any) => m.role === "system");
+    const hasSystem = capturedBody.messages.some((m) => m.role === "system");
     assert.ok(hasSystem, "System message should be preserved");
 
     const lastMessage = capturedBody.messages[capturedBody.messages.length - 1];
@@ -434,7 +434,7 @@ test("chatCore integration: compression handles tool messages", async () => {
   const connectionId = connection.id;
 
   // Mock fetch to capture the request
-  let capturedBody: any = null;
+  let capturedBody: { messages: { role: string; content: string }[] } | null = null;
   globalThis.fetch = async (url: string | URL | Request, init?: RequestInit) => {
     if (init?.body) {
       capturedBody = JSON.parse(init.body as string);
@@ -470,7 +470,7 @@ test("chatCore integration: compression handles tool messages", async () => {
     assert.ok(result.success, "Request should succeed");
     assert.ok(capturedBody, "Fetch should have been called");
 
-    const toolMessage = capturedBody.messages.find((m: any) => m.role === "tool");
+    const toolMessage = capturedBody.messages.find((m) => m.role === "tool");
     assert.ok(toolMessage, "Tool message should exist");
 
     // Tool message should be truncated if compression was triggered
@@ -570,8 +570,7 @@ test("chatCore integration: combo requests run proactive compression before Kiro
 
     // Ensure request was translated to Kiro shape (messages are not sent directly upstream).
     const conversationState = capturedTranslatedBody?.conversationState as
-      | Record<string, unknown>
-      | undefined;
+      Record<string, unknown> | undefined;
     assert.ok(conversationState, "Kiro translated request should include conversationState");
 
     const history = Array.isArray(conversationState?.history)
@@ -584,8 +583,7 @@ test("chatCore integration: combo requests run proactive compression before Kiro
 
     const currentMessage = conversationState?.currentMessage as Record<string, unknown> | undefined;
     const userInputMessage = currentMessage?.userInputMessage as
-      | Record<string, unknown>
-      | undefined;
+      Record<string, unknown> | undefined;
     const currentContent =
       typeof userInputMessage?.content === "string" ? userInputMessage.content : "";
     assert.match(currentContent, /Please summarize everything\./);
@@ -594,7 +592,9 @@ test("chatCore integration: combo requests run proactive compression before Kiro
   }
 });
 
-test("chatCore integration: assigned compression combo applies language packs and output mode", async () => {
+// Internal dispatches still honor operator settings. Public dispatches have a
+// per-request policy and are exercised separately in request-context.test.ts.
+test("internal chatCore integration: assigned compression combo applies language packs and output mode", async () => {
   const provider = "openai";
   const model = "gpt-4";
 
@@ -645,7 +645,7 @@ test("chatCore integration: assigned compression combo applies language packs an
     true
   );
 
-  let capturedBody: any = null;
+  let capturedBody: { messages: { role: string; content: string }[] } | null = null;
   globalThis.fetch = async (_url: string | URL | Request, init?: RequestInit) => {
     if (init?.body) {
       capturedBody = JSON.parse(init.body as string);
@@ -672,7 +672,7 @@ test("chatCore integration: assigned compression combo applies language packs an
       modelInfo: { provider, model },
       credentials: { apiKey: "test-key" },
       log: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
-      clientRawRequest: { endpoint: "/v1/chat/completions", headers: new Map() },
+      clientRawRequest: { endpoint: "/internal/chat", headers: new Map() },
       connectionId: connection.id,
       isCombo: true,
       comboName: "assigned-compression-combo",
@@ -702,7 +702,7 @@ test("chatCore integration: assigned compression combo applies language packs an
   }
 });
 
-test("chatCore integration: default stacked compression combo applies for unassigned stacked requests", async () => {
+test("internal chatCore integration: default stacked compression combo applies for unassigned stacked requests", async () => {
   const provider = "openai";
   const model = "gpt-4";
 
@@ -768,7 +768,7 @@ test("chatCore integration: default stacked compression combo applies for unassi
       modelInfo: { provider, model },
       credentials: { apiKey: "test-key" },
       log: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
-      clientRawRequest: { endpoint: "/v1/chat/completions", headers: new Map() },
+      clientRawRequest: { endpoint: "/internal/chat", headers: new Map() },
       connectionId: connection.id,
       onCredentialsRefreshed: () => {},
       onRequestSuccess: () => {},
@@ -860,7 +860,7 @@ test.skip("chatCore integration: seeded default combo runs RTK before Caveman", 
       modelInfo: { provider, model },
       credentials: { apiKey: "test-key" },
       log: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
-      clientRawRequest: { endpoint: "/v1/chat/completions", headers: new Map() },
+      clientRawRequest: { endpoint: "/internal/chat", headers: new Map() },
       connectionId: connection.id,
       onCredentialsRefreshed: () => {},
       onRequestSuccess: () => {},
@@ -894,7 +894,7 @@ test.skip("chatCore integration: seeded default combo runs RTK before Caveman", 
   }
 });
 
-test("chatCore integration: modular compression records analytics row best-effort", async () => {
+test("internal chatCore integration: modular compression records analytics row best-effort", async () => {
   const provider = "openai";
   const model = "gpt-4";
 
@@ -939,7 +939,7 @@ test("chatCore integration: modular compression records analytics row best-effor
       modelInfo: { provider, model },
       credentials: { apiKey: "test-key" },
       log: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
-      clientRawRequest: { endpoint: "/v1/chat/completions", headers: new Map() },
+      clientRawRequest: { endpoint: "/internal/chat", headers: new Map() },
       connectionId: connection.id,
       onCredentialsRefreshed: () => {},
       onRequestSuccess: () => {},
@@ -973,7 +973,7 @@ test("chatCore integration: modular compression records analytics row best-effor
   }
 });
 
-test("chatCore integration: caveman output mode skipped when compression is globally disabled", async () => {
+test("internal chatCore integration: caveman output mode skipped when compression is globally disabled", async () => {
   const provider = "openai";
   const model = "gpt-4";
 
@@ -994,7 +994,7 @@ test("chatCore integration: caveman output mode skipped when compression is glob
     isActive: true,
   });
 
-  let capturedBody: any = null;
+  let capturedBody: { messages: { role: string; content: string }[] } | null = null;
   globalThis.fetch = async (_url: string | URL | Request, init?: RequestInit) => {
     if (init?.body) {
       capturedBody = JSON.parse(init.body as string);
@@ -1021,7 +1021,7 @@ test("chatCore integration: caveman output mode skipped when compression is glob
       modelInfo: { provider, model },
       credentials: { apiKey: "test-key" },
       log: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
-      clientRawRequest: { endpoint: "/v1/chat/completions", headers: new Map() },
+      clientRawRequest: { endpoint: "/internal/chat", headers: new Map() },
       connectionId: connection.id,
       onCredentialsRefreshed: () => {},
       onRequestSuccess: () => {},
@@ -1043,7 +1043,7 @@ test("chatCore integration: caveman output mode skipped when compression is glob
   }
 });
 
-test("chatCore integration: caveman output mode injected when both compression and output mode are enabled", async () => {
+test("internal chatCore integration: caveman output mode injected when both compression and output mode are enabled", async () => {
   const provider = "openai";
   const model = "gpt-4";
 
@@ -1064,7 +1064,7 @@ test("chatCore integration: caveman output mode injected when both compression a
     isActive: true,
   });
 
-  let capturedBody: any = null;
+  let capturedBody: { messages: { role: string; content: string }[] } | null = null;
   globalThis.fetch = async (_url: string | URL | Request, init?: RequestInit) => {
     if (init?.body) {
       capturedBody = JSON.parse(init.body as string);
@@ -1091,7 +1091,7 @@ test("chatCore integration: caveman output mode injected when both compression a
       modelInfo: { provider, model },
       credentials: { apiKey: "test-key" },
       log: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
-      clientRawRequest: { endpoint: "/v1/chat/completions", headers: new Map() },
+      clientRawRequest: { endpoint: "/internal/chat", headers: new Map() },
       connectionId: connection.id,
       onCredentialsRefreshed: () => {},
       onRequestSuccess: () => {},

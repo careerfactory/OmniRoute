@@ -507,7 +507,13 @@ function getContentBlocksFromMessage(
   if (msg.role === "tool") {
     // T02: Strip empty text blocks from nested tool_result content to avoid Anthropic 400
     const toolContent = Array.isArray(msg.content)
-      ? stripEmptyTextBlocks(msg.content)
+      ? stripEmptyTextBlocks(
+          msg.content.flatMap((part) =>
+            ["image_url", "file", "input_file"].includes(part?.type)
+              ? getContentBlocksFromMessage({ role: "user", content: [part] })
+              : [part]
+          )
+        )
       : msg.content;
     blocks.push({
       type: "tool_result",
@@ -537,7 +543,8 @@ function getContentBlocksFromMessage(
             ...(part.is_error && { is_error: part.is_error }),
           });
         } else if (part.type === "image_url") {
-          const url = part.image_url.url;
+          const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url;
+          if (typeof url !== "string") continue;
           const match = url.match(/^data:([^;]+);base64,(.+)$/);
           if (match) {
             blocks.push({
@@ -550,6 +557,24 @@ function getContentBlocksFromMessage(
               source: { type: "url", url },
             });
           }
+        } else if (part.type === "file" || part.type === "input_file") {
+          const file = part.file ?? part;
+          const data = file.file_data ?? file.file_url ?? file.data;
+          const match = typeof data === "string" && data.match(/^data:([^;]+);base64,(.+)$/s);
+          const source = file.file_id
+            ? { type: "file", file_id: file.file_id }
+            : match
+              ? { type: "base64", media_type: match[1], data: match[2] }
+              : typeof data === "string" && /^https?:/.test(data)
+                ? { type: "url", url: data }
+                : { type: "base64", media_type: file.mime_type ?? "application/pdf", data };
+          blocks.push({
+            type: "document",
+            source,
+            ...(file.filename ? { title: file.filename } : {}),
+          });
+        } else if (part.type === "document" && part.source) {
+          blocks.push(part);
         } else if (part.type === "image" && part.source) {
           blocks.push({ type: "image", source: part.source });
         } else if (part.type === "image" && typeof part.image === "string") {

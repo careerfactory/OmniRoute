@@ -180,6 +180,14 @@ import {
 } from "@/lib/logEnv";
 import { logAuditEvent } from "@/lib/compliance";
 import { emit } from "@/lib/events/eventBus";
+import { getResolvedModelCapabilities } from "@/lib/modelCapabilities";
+import {
+  readContextPolicy,
+  contextFailure,
+  fitContext,
+  upstreamPlugins,
+  confirmedOverflow,
+} from "../services/requestContext.ts";
 import { adaptBodyForCompression } from "../services/compression/bodyAdapter.ts";
 import { ensureEngineBreakdown } from "../services/compression/engineBreakdown.ts";
 import { handleBypassRequest } from "../utils/bypassHandler.ts";
@@ -385,6 +393,12 @@ export async function handleChatCore({
   modelPinned = false,
 }) {
   let { provider, model, extendedContext } = modelInfo;
+  const policy =
+    clientRawRequest?.contextPolicy ??
+    (/\/v1\//.test(clientRawRequest?.endpoint ?? "") ? readContextPolicy(body?.plugins) : null);
+  const contextError = (param = body?.input !== undefined ? "input" : "messages") =>
+    contextFailure(policy?.enabled, param, clientRawRequest?.endpoint?.endsWith("/messages"));
+  if (policy?.invalid) return contextError("plugins");
   // ── Memory pressure guard ────────────────────────────────────────────
   // Reject early if V8 heap is already near the 256MB limit. Prevents
   // cascading OOM when many large-context requests arrive concurrently.
@@ -914,7 +928,8 @@ export async function handleChatCore({
   });
   effectiveServiceTier = resolveEffectiveServiceTier(body);
   setGeminiThoughtSignatureMode(settings.antigravitySignatureCacheMode);
-  const semanticCacheEnabled = settings.semanticCacheEnabled !== false;
+  // The legacy cache signature omits plugin state. Never reuse compressed completions.
+  const semanticCacheEnabled = settings.semanticCacheEnabled !== false && !policy?.plugins?.length;
 
   const reqLogger = await createRequestLogger(sourceFormat, targetFormat, model, {
     enabled: detailedLoggingEnabled,
@@ -990,12 +1005,10 @@ export async function handleChatCore({
   const memorySettings = injectionResult.memorySettings;
 
   // Translate request (pass reqLogger for intermediate logging)
-  // ── Proactive Context Compression (Phase 4) ──
-  // Check if context exceeds 70% of limit and compress proactively before sending to provider.
-  // This prevents "prompt too long" errors for large-but-not-full contexts.
-  const compressionBody = body
-    ? adaptBodyForCompression(body as Record<string, unknown>).body
-    : null;
+  // Public generations use only the request policy. Keep operator-configured
+  // compression isolated to internal dispatches without a public policy.
+  const compressionBody =
+    !policy && body ? adaptBodyForCompression(body as Record<string, unknown>).body : null;
   const allMessages = compressionBody?.messages || body?.contents || body?.request?.contents || [];
   let cavemanOutputModeApplied = false;
   let cavemanOutputModeIntensity: string | null = null;
@@ -1005,7 +1018,32 @@ export async function handleChatCore({
   // settings read below, then threaded to executor.execute() further down. Lives at
   // function scope because the read happens inside the per-message compression block.
   let contextEditingEnabled = false;
-  if (body && Array.isArray(allMessages) && allMessages.length > 0) {
+  const limits = policy?.enabled
+    ? (() => {
+        const caps = getResolvedModelCapabilities({ provider, model: effectiveModel });
+        return {
+          window: getTokenLimit(provider, effectiveModel),
+          maxInput: caps.maxInputTokens,
+          outputs: caps.modalitiesOutput,
+          maxMessages:
+            modelInfo.maxMessages ?? (targetFormat === FORMATS.CLAUDE ? 100000 : undefined),
+          imageTokens: modelInfo.imageTokens,
+        };
+      })()
+    : null;
+  if (policy) {
+    if (limits) {
+      const fit = fitContext(body, limits);
+      if (fit.overflow) {
+        trackPendingRequest(model, provider, pendingConnId, false);
+        return contextError();
+      }
+      if (fit.removed) {
+        preCompressionBody = body;
+        body = fit.body;
+      }
+    }
+  } else if (body && Array.isArray(allMessages) && allMessages.length > 0) {
     let estimatedTokens = estimateTokens(allMessages);
     const compressionSettingsResult = await resolveCompressionSettings(log);
     const compressionSettings: CompressionConfig | null = compressionSettingsResult.settings;
@@ -2243,8 +2281,13 @@ export async function handleChatCore({
     clientAbortSignal: clientRawRequest?.signal,
   });
 
+  if (policy) {
+    // Restore non-local plugins even when the protocol translator built a fresh body.
+    // The executor applies the OpenRouter override at the actual outbound URL.
+    translatedBody = upstreamPlugins(translatedBody, policy.plugins, false);
+  }
   const dedupRequestBody = { ...translatedBody, model: `${provider}/${model}`, stream };
-  const dedupEnabled = shouldDeduplicate(dedupRequestBody);
+  const dedupEnabled = !policy?.plugins?.length && shouldDeduplicate(dedupRequestBody);
   const dedupHash = dedupEnabled ? computeRequestHash(dedupRequestBody) : null;
 
   let firstProgressRetried = false;
@@ -2370,6 +2413,7 @@ export async function handleChatCore({
                           onCredentialsRefreshed,
                           skipUpstreamRetry,
                           ...options,
+                          clientPlugins: policy?.plugins,
                           contextEditing: { enabled: contextEditingEnabled },
                         })
                       ),
@@ -2655,6 +2699,7 @@ export async function handleChatCore({
                               ),
                               onCredentialsRefreshed,
                               skipUpstreamRetry,
+                              clientPlugins: policy?.plugins,
                               contextEditing: { enabled: contextEditingEnabled },
                             })
                           ),
@@ -2876,7 +2921,26 @@ export async function handleChatCore({
   let claudePromptCacheLogMeta = null;
 
   try {
-    const result = await executeProviderRequest(effectiveModel, true);
+    let result = await executeProviderRequest(effectiveModel, true);
+    // Only a rejected request can be retried. Never consume a successful stream to probe its size.
+    if (
+      limits &&
+      !preCompressionBody &&
+      !firstProgressRetried &&
+      firstProgressMode !== "fallback" &&
+      [400, 422].includes(result.response.status)
+    ) {
+      const details = await parseUpstreamError(result.response.clone(), provider);
+      if (confirmedOverflow(details.statusCode, details.message, details.errorCode)) {
+        const retry = fitContext(translatedBody, limits, true);
+        if (retry.removed) {
+          preCompressionBody = body;
+          translatedBody = retry.body;
+          await result.response.body?.cancel();
+          result = await executeProviderRequest(effectiveModel, false);
+        }
+      }
+    }
 
     providerResponse = result.response;
     providerUrl = result.url;
@@ -3161,6 +3225,7 @@ export async function handleChatCore({
             clientHeaders: buildExecutorClientHeaders(clientRawRequest?.headers, userAgent),
             onCredentialsRefreshed,
             skipUpstreamRetry: isCombo,
+            clientPlugins: policy?.plugins,
             contextEditing: { enabled: contextEditingEnabled },
           })
         );
@@ -3245,6 +3310,20 @@ export async function handleChatCore({
       upstreamErrorBody = details.responseBody;
       upstreamErrorCode = details.errorCode as string | undefined;
       upstreamErrorType = details.errorType as string | undefined;
+    }
+
+    if (policy && confirmedOverflow(statusCode, message, upstreamErrorCode)) {
+      const failure = contextError();
+      persistAttemptLogs({
+        status: 400,
+        error: failure.error,
+        providerRequest: finalBody || translatedBody,
+        providerResponse: upstreamErrorBody,
+        clientResponse: await failure.response.clone().json(),
+        cacheSource: "upstream",
+      });
+      persistFailureUsage(400, "context_length_exceeded");
+      return failure;
     }
 
     // T06/T10/T36: classify provider errors and persist terminal account states.
@@ -3501,6 +3580,7 @@ export async function handleChatCore({
     } else if (
       firstProgressMode !== "fallback" &&
       !firstProgressRetried &&
+      !policy &&
       isContextOverflowError(statusCode, message)
     ) {
       const familyCandidates = getModelFamily(currentModel).filter(
@@ -4468,7 +4548,9 @@ export async function handleChatCore({
       onStreamComplete,
       apiKeyInfo,
       handleStreamFailure,
-      copilotCompatibleReasoning
+      copilotCompatibleReasoning,
+      false,
+      policy?.enabled
     );
   } else if (needsTranslation(targetFormat, clientResponseFormat)) {
     // Standard translation for other providers
@@ -4493,7 +4575,8 @@ export async function handleChatCore({
       resolveSuppressThinkClose({
         userAgent: streamUserAgent,
         thinkingMarkerHeader,
-      })
+      }),
+      policy?.enabled
     );
   } else {
     log?.debug?.("STREAM", `Standard passthrough mode`);
@@ -4507,7 +4590,8 @@ export async function handleChatCore({
       onStreamComplete,
       apiKeyInfo,
       handleStreamFailure,
-      clientResponseFormat
+      clientResponseFormat,
+      policy?.enabled
     );
   }
 

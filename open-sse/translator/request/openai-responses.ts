@@ -78,6 +78,10 @@ export function openaiResponsesToOpenAIRequest(
   }
 
   const result: JsonRecord = { ...root };
+  if (root.max_output_tokens !== undefined) {
+    result.max_tokens = root.max_output_tokens;
+    delete result.max_output_tokens;
+  }
 
   // GPT-5 verbosity: Responses `text.verbosity` → Chat Completions top-level `verbosity`.
   // Chat has no `text` wrapper, so carry the level across and drop the Responses-only
