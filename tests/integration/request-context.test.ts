@@ -430,3 +430,43 @@ test("OpenRouter retry after real provider rejection has exactly one disabled di
   assert.equal(sent.length, before + 2);
   for (const wire of sent.slice(before)) assert.deepEqual(wire.plugins, [parser, disabled]);
 });
+test("an unknown compatible model window cannot be inferred from its name", async () => {
+  const text = "x".repeat(1650000);
+  const messages = [sample.messages[0], { role: "assistant", content: text }, sample.messages[2]];
+  const result = await send({ ...sample, messages, plugins: [enabledPlugin] }, compatible);
+  assert.equal(result.success, true);
+  assert.equal(sent.at(-1)!.messages.length, 3);
+  assert.equal(hash(sent.at(-1)!.messages[1].content[0].text), hash(text));
+});
+test("URL fallback applies OpenRouter override at the final destination", async () => {
+  const { BaseExecutor } = await import("../../open-sse/executors/base.ts");
+  const executor = new BaseExecutor("test-compatible", {
+    baseUrls: [
+      "https://primary.invalid/v1/chat/completions",
+      "https://openrouter.ai/api/v1/chat/completions",
+    ],
+  });
+  const fetchBefore = globalThis.fetch;
+  const before = sent.length;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("primary.invalid")) {
+      sent.push(JSON.parse(String(init?.body)));
+      throw new Error("synthetic transport failure");
+    }
+    return fetchBefore(url, init);
+  };
+  try {
+    await executor.execute({
+      model: sample.model,
+      body: { ...sample, plugins: [parser] },
+      clientPlugins: [enabledPlugin, parser],
+      credentials: { apiKey: "test-key" },
+      stream: false,
+    });
+    assert.equal(sent.length, before + 2);
+    assert.deepEqual(sent[before].plugins, [parser]);
+    assert.deepEqual(sent[before + 1].plugins, [disabled, parser]);
+  } finally {
+    globalThis.fetch = fetchBefore;
+  }
+});

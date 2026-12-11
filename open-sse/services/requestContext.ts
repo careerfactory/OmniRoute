@@ -64,6 +64,8 @@ export function confirmedOverflow(status: number, message: string, code?: unknow
     (status === 400 || status === 422) &&
     (code === "context_length_exceeded" ||
       code === "prompt_too_long" ||
+      code === "context_window_exceeded" ||
+      code === "context_overflow" ||
       /context_length_exceeded|prompt is too long|prompt too long|maximum context length is \d+|exceeds? (?:the |this model's |the model's )?(?:maximum )?context (?:length|window|limit)|context (?:length|window) exceeded|too many messages\b/i.test(
         message
       ))

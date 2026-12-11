@@ -303,6 +303,7 @@ import { computeRequestHash, deduplicate, shouldDeduplicate } from "../services/
 import {
   compressContext,
   estimateTokens,
+  getKnownContextWindow,
   getTokenLimit,
   resolveComboContextLimit,
 } from "../services/contextManager.ts";
@@ -1022,8 +1023,8 @@ export async function handleChatCore({
     ? (() => {
         const caps = getResolvedModelCapabilities({ provider, model: effectiveModel });
         return {
-          window: getTokenLimit(provider, effectiveModel),
-          maxInput: caps.maxInputTokens,
+          window: getKnownContextWindow(provider, effectiveModel) ?? Infinity,
+          maxInput: caps.maxInputTokens === caps.contextWindow ? null : caps.maxInputTokens,
           outputs: caps.modalitiesOutput,
           maxMessages:
             modelInfo.maxMessages ?? (targetFormat === FORMATS.CLAUDE ? 100000 : undefined),
@@ -4023,7 +4024,7 @@ export async function handleChatCore({
     const hasProviderUsage = usage && typeof usage === "object";
     const legacyCostEstimate = applyClientUsage(
       translatedResponse,
-      body,
+      policy && preCompressionBody ? (finalBody ?? translatedBody) : body,
       clientResponseFormat,
       !hasProviderUsage
     );
