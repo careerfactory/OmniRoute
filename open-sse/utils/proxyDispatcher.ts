@@ -155,6 +155,24 @@ function createRoundRobinDirectDispatcher(connectionLimit: number): Dispatcher {
   return createRoundRobinDispatcher(dispatchers);
 }
 
+const imageEditTimeouts = { connectTimeout: 10_000, headersTimeout: 300_000, bodyTimeout: 300_000 };
+
+export function getImageEditDispatcher(): Dispatcher {
+  const cache = getDispatcherCache();
+  const key = "image-edits:direct";
+  let dispatcher = cache.get(key);
+  if (!dispatcher) {
+    dispatcher = new Agent({
+      ...getDispatcherOptions(),
+      ...imageEditTimeouts,
+      connections: getDefaultDispatcherConnectionLimit(),
+      pipelining: 0,
+    });
+    cache.set(key, dispatcher);
+  }
+  return dispatcher;
+}
+
 export function getDefaultDispatcher(): Dispatcher {
   let dispatcher = getDefaultCachedDispatcher();
   if (!dispatcher) {
@@ -429,12 +447,16 @@ export function __createRoundRobinDispatcherForTest(dispatchers: Dispatcher[]): 
   return createRoundRobinDispatcher(dispatchers);
 }
 
-export function createProxyDispatcher(proxyUrl: string): Dispatcher {
+export function createProxyDispatcher(proxyUrl: string, profile?: "image-edits"): Dispatcher {
   const normalizedUrl = normalizeProxyUrl(proxyUrl, "proxy dispatcher");
   const dispatcherCache = getDispatcherCache();
-  const proxyDispatcherOptions = getProxyDispatcherOptions();
+  const proxyDispatcherOptions = {
+    ...getProxyDispatcherOptions(),
+    ...(profile === "image-edits" ? imageEditTimeouts : {}),
+  };
+  const cacheKey = profile ? `${profile}:${normalizedUrl}` : normalizedUrl;
 
-  let dispatcher = dispatcherCache.get(normalizedUrl);
+  let dispatcher = dispatcherCache.get(cacheKey);
   if (dispatcher) return dispatcher;
 
   const parsed = new URL(normalizedUrl);
@@ -479,13 +501,25 @@ export function createProxyDispatcher(proxyUrl: string): Dispatcher {
       // undici <8.6 → silently ignored (that version already tunneled by default).
       proxyTunnel: true,
       ...proxyDispatcherOptions,
-      ...(family !== null
-        ? { proxyTls: { family, autoSelectFamily: false } as ProxyAgent.Options["proxyTls"] }
+      ...(family !== null || profile === "image-edits"
+        ? {
+            proxyTls: {
+              ...(family !== null ? { family, autoSelectFamily: false } : {}),
+              ...(profile === "image-edits" ? { timeout: imageEditTimeouts.connectTimeout } : {}),
+            } as ProxyAgent.Options["proxyTls"],
+          }
+        : {}),
+      ...(profile === "image-edits"
+        ? {
+            requestTls: {
+              timeout: imageEditTimeouts.connectTimeout,
+            } as ProxyAgent.Options["requestTls"],
+          }
         : {}),
     });
   }
 
-  dispatcherCache.set(normalizedUrl, dispatcher);
+  dispatcherCache.set(cacheKey, dispatcher);
   return dispatcher;
 }
 
