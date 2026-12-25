@@ -6,6 +6,7 @@ import {
   buildVercelRelayHeaders,
   createProxyDispatcher,
   getDefaultDispatcher,
+  getImageEditDispatcher,
   getRetryDispatcher,
   isRelayType,
   normalizeProxyUrl,
@@ -107,7 +108,6 @@ export function describeFetchCause(err: unknown): string {
   return parts.join(" | ") || String(err);
 }
 
-
 function isStreamLikeBody(body: unknown): boolean {
   return (
     body !== null &&
@@ -133,6 +133,7 @@ function requestHasNonReplayableBody(
 /** Injectable dependencies for testability (Approach B DI). */
 export type ProxyFetchDeps = {
   undiciFetch?: FetchWithDispatcher;
+  profile?: "image-edits";
   nativeFetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 };
 
@@ -430,12 +431,17 @@ async function patchedFetch(
     resolved = resolveProxyForRequest(targetUrl);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.error(`[ProxyFetch] Proxy configuration error: ${message}`);
+    if (deps.profile !== "image-edits")
+      console.error(`[ProxyFetch] Proxy configuration error: ${message}`);
     throw error;
   }
   const { source, proxyUrl } = resolved;
 
   if (!proxyUrl) {
+    if (deps.profile === "image-edits") {
+      const send = deps.undiciFetch ?? undiciFetch;
+      return send(input, { ...options, dispatcher: getImageEditDispatcher() });
+    }
     // TLS fingerprint spoofing for direct connections (no proxy configured)
     if (isTlsFingerprintEnabled() && tlsClient.available) {
       try {
@@ -606,7 +612,7 @@ async function patchedFetch(
   }
 
   try {
-    const dispatcher = createProxyDispatcher(proxyUrl);
+    const dispatcher = createProxyDispatcher(proxyUrl, deps.profile);
     const _undiciProxy =
       deps.undiciFetch ?? (undiciFetch as unknown as (...args: unknown[]) => Promise<Response>);
     return await _undiciProxy(input, {
@@ -615,7 +621,8 @@ async function patchedFetch(
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.error(`[ProxyFetch] Proxy request failed (${source}, fail-closed): ${message}`);
+    if (deps.profile !== "image-edits")
+      console.error(`[ProxyFetch] Proxy request failed (${source}, fail-closed): ${message}`);
     throw error;
   }
 }

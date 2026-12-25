@@ -91,6 +91,7 @@ type CallLogSummaryRow = {
   provider_node_prefix?: string | null;
   resolved_account?: string | null;
   correlation_id?: string | null;
+  internal_image_edit?: string | null;
   model_pinned?: number | null;
 };
 
@@ -514,6 +515,7 @@ function mapSummaryRow(row: CallLogSummaryRow) {
     hasResponseBody: toNumber(row.has_response_body) === 1,
     hasPipelineDetails: toNumber(row.has_pipeline_details) === 1,
     correlationId: row.correlation_id || null,
+    internalImageEdit: row.internal_image_edit ? parseStoredPayload(row.internal_image_edit) : null,
     modelPinned: toNumber(row.model_pinned) === 1,
   };
 }
@@ -547,7 +549,10 @@ function getLegacyInlineDetail(id: string) {
 }
 
 export async function saveCallLog(entry: any) {
-  if (!shouldPersistToDisk) return;
+  if (!shouldPersistToDisk) {
+    if (entry.internalImageEdit) throw new Error("Image edit call logging unavailable");
+    return;
+  }
 
   try {
     const apiKeyId = entry.apiKeyId || null;
@@ -604,6 +609,7 @@ export async function saveCallLog(entry: any) {
         toStringOrNull(entry.comboExecutionKey) || toStringOrNull(entry.comboStepId),
       correlationId: entry.correlationId || null,
       modelPinned: entry.modelPinned ? 1 : 0,
+      internalImageEdit: entry.internalImageEdit ? JSON.stringify(entry.internalImageEdit) : null,
     };
 
     const requestSummary = noLogEnabled
@@ -652,7 +658,7 @@ export async function saveCallLog(entry: any) {
         combo_name, combo_step_id, combo_execution_key, error_summary, detail_state,
         artifact_relpath, artifact_size_bytes, artifact_sha256,
         has_request_body, has_response_body, has_pipeline_details, request_summary,
-        correlation_id, model_pinned
+        correlation_id, model_pinned, internal_image_edit
       )
       VALUES (
         @id, @timestamp, @method, @path, @status, @model, @requestedModel, @provider,
@@ -663,7 +669,7 @@ export async function saveCallLog(entry: any) {
         @comboName, @comboStepId, @comboExecutionKey, @errorSummary, @detailState,
         @artifactRelPath, @artifactSizeBytes, @artifactSha256,
         @hasRequestBody, @hasResponseBody, @hasPipelineDetails, @requestSummary,
-        @correlationId, @modelPinned
+        @correlationId, @modelPinned, @internalImageEdit
       )
     `
     ).run({
@@ -681,6 +687,7 @@ export async function saveCallLog(entry: any) {
 
     scheduleCallLogRotation();
   } catch (error) {
+    if (entry.internalImageEdit) throw error;
     console.error("[callLogs] Failed to save call log:", (error as Error).message);
   }
 }

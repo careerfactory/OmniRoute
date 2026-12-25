@@ -1,3 +1,7 @@
+import {
+  hasInternalImageEditToken,
+  isInternalImageEditPath,
+} from "@/shared/utils/internalImageEditAuth";
 import { isDashboardSessionAuthenticated } from "@/shared/utils/apiAuth.ts";
 import { isRequireApiKeyEnabled } from "@/shared/utils/featureFlags";
 import { extractApiKey } from "@/sse/services/auth.ts";
@@ -48,6 +52,12 @@ function maskKeyId(apiKey: string): string {
 export const clientApiPolicy: RoutePolicy = {
   routeClass: "CLIENT_API",
   async evaluate(ctx: PolicyContext): Promise<AuthOutcome> {
+    if (
+      isInternalImageEditPath(ctx.classification.normalizedPath) &&
+      hasInternalImageEditToken(ctx.request.headers)
+    ) {
+      return allow({ kind: "client_api_key", id: "internal-image-edit" });
+    }
     const bearer = extractBearer(ctx.request as Request);
     if (!bearer) {
       // The WS descriptor handshake is a metadata read; the route handler

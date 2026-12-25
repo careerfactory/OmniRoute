@@ -1,3 +1,5 @@
+import { handleSmartAipackEdit, smartAipackEditResponse } from "@/lib/images/smartAipackEditRoute";
+import { hasInternalImageEditToken } from "@/shared/utils/internalImageEditAuth";
 import {
   handleImageEdit,
   handleOpenAIImageEdit,
@@ -288,4 +290,20 @@ async function postHandler(request: Request, context) {
   );
 }
 
-export const POST = withInjectionGuard(postHandler);
+const publicPost = withInjectionGuard(postHandler);
+
+export async function GET(request: Request) {
+  if (!hasInternalImageEditToken(request.headers)) return new Response(null, { status: 404 });
+  return smartAipackEditResponse({ ready: true }, 200);
+}
+
+export async function POST(request: Request, context: unknown) {
+  if (hasInternalImageEditToken(request.headers)) return handleSmartAipackEdit(request);
+  if (
+    request.headers.has("x-ai-gateway-admission-token") ||
+    [...request.headers.keys()].some((header) => header.startsWith("x-omniroute-image-edit-"))
+  ) {
+    return new Response(null, { status: 403 });
+  }
+  return publicPost(request, context);
+}
