@@ -140,6 +140,24 @@ function createRoundRobinDirectDispatcher(connectionLimit: number): Dispatcher {
   return createRoundRobinDispatcher(dispatchers);
 }
 
+const imageEditTimeouts = { connectTimeout: 10_000, headersTimeout: 300_000, bodyTimeout: 300_000 };
+
+export function getImageEditDispatcher(): Dispatcher {
+  const cache = getDispatcherCache();
+  const key = "image-edits:direct";
+  let dispatcher = cache.get(key);
+  if (!dispatcher) {
+    dispatcher = new Agent({
+      ...getDispatcherOptions(),
+      ...imageEditTimeouts,
+      connections: getDefaultDispatcherConnectionLimit(),
+      pipelining: 0,
+    });
+    cache.set(key, dispatcher);
+  }
+  return dispatcher;
+}
+
 export function getDefaultDispatcher(): Dispatcher {
   let dispatcher = getDefaultCachedDispatcher();
   if (!dispatcher) {
@@ -230,6 +248,19 @@ function buildProxyUrlString(parsed: URL, port: string): string {
     ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ""}@`
     : "";
   return `${parsed.protocol}//${auth}${parsed.hostname}:${port}`;
+}
+
+export function requiresCancellableSseTransport(url: string, options: RequestInit): boolean {
+  const origins = process.env.OMNIROUTE_CANCELLABLE_SSE_ORIGINS;
+  if (!origins || !options.signal || typeof options.body !== "string") return false;
+
+  try {
+    const origin = new URL(url).origin;
+    return origins.split(",").some((entry) => entry.trim() === origin)
+      && JSON.parse(options.body)?.stream === true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -414,12 +445,16 @@ export function __createRoundRobinDispatcherForTest(dispatchers: Dispatcher[]): 
   return createRoundRobinDispatcher(dispatchers);
 }
 
-export function createProxyDispatcher(proxyUrl: string): Dispatcher {
+export function createProxyDispatcher(proxyUrl: string, profile?: "image-edits"): Dispatcher {
   const normalizedUrl = normalizeProxyUrl(proxyUrl, "proxy dispatcher");
   const dispatcherCache = getDispatcherCache();
-  const proxyDispatcherOptions = getProxyDispatcherOptions();
+  const proxyDispatcherOptions = {
+    ...getProxyDispatcherOptions(),
+    ...(profile === "image-edits" ? imageEditTimeouts : {}),
+  };
+  const cacheKey = profile ? `${profile}:${normalizedUrl}` : normalizedUrl;
 
-  let dispatcher = dispatcherCache.get(normalizedUrl);
+  let dispatcher = dispatcherCache.get(cacheKey);
   if (dispatcher) return dispatcher;
 
   const parsed = new URL(normalizedUrl);
@@ -455,16 +490,35 @@ export function createProxyDispatcher(proxyUrl: string): Dispatcher {
     // `{ family, autoSelectFamily }` pin. At runtime undici merges these options into
     // net.connect (the uri already carries the host:port), so the partial pin is
     // valid; the cast suppresses the spurious missing-`port` error.
-    dispatcher = new ProxyAgent({
+    const agentOptions = {
       uri: cleanUri,
       ...proxyDispatcherOptions,
-      ...(family !== null
-        ? { proxyTls: { family, autoSelectFamily: false } as ProxyAgent.Options["proxyTls"] }
+      connections: 1,
+      ...(family !== null || profile === "image-edits"
+        ? {
+            proxyTls: {
+              ...(family !== null ? { family, autoSelectFamily: false } : {}),
+              ...(profile === "image-edits" ? { timeout: imageEditTimeouts.connectTimeout } : {}),
+            } as ProxyAgent.Options["proxyTls"],
+          }
         : {}),
-    });
+      ...(profile === "image-edits"
+        ? {
+            requestTls: {
+              timeout: imageEditTimeouts.connectTimeout,
+            } as ProxyAgent.Options["requestTls"],
+          }
+        : {}),
+    };
+    // A warm HTTP/2 session can accept requests into its queue before the pool
+    // notices that their bodies cannot run concurrently. Separate the lanes
+    // before dispatch so a burst cannot accumulate behind one session.
+    dispatcher = createRoundRobinDispatcher(
+      Array.from({ length: proxyDispatcherOptions.connections }, () => new ProxyAgent(agentOptions))
+    );
   }
 
-  dispatcherCache.set(normalizedUrl, dispatcher);
+  dispatcherCache.set(cacheKey, dispatcher);
   return dispatcher;
 }
 

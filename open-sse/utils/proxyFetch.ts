@@ -6,14 +6,16 @@ import {
   buildVercelRelayHeaders,
   createProxyDispatcher,
   getDefaultDispatcher,
+  getImageEditDispatcher,
   getRetryDispatcher,
   isRelayType,
   normalizeProxyUrl,
   proxyConfigToUrl,
   proxyUrlForLogs,
+  requiresCancellableSseTransport,
 } from "./proxyDispatcher.ts";
 import tlsClient from "./tlsClient.ts";
-import { isProxyReachable } from "@/lib/proxyHealth";
+import { getProxyFailure, isProxyReachable, proxyFailureReason } from "@/lib/proxyHealth";
 import {
   isControlPlaneProxyDirectFallbackEnabled,
   isFeatureFlagEnabled,
@@ -39,7 +41,7 @@ const tlsFingerprintContext = new AsyncLocalStorage<TlsFingerprintStore>();
  * the egress logger read the innermost applied proxy (the last writer wins, which
  * is the executor's per-account proxy).
  */
-export type AppliedProxySink = { proxy: unknown };
+export type AppliedProxySink = { proxy: unknown; transportFailed?: boolean };
 const appliedProxyContext = new AsyncLocalStorage<AppliedProxySink>();
 
 /**
@@ -107,7 +109,6 @@ export function describeFetchCause(err: unknown): string {
   return parts.join(" | ") || String(err);
 }
 
-
 function isStreamLikeBody(body: unknown): boolean {
   return (
     body !== null &&
@@ -133,6 +134,7 @@ function requestHasNonReplayableBody(
 /** Injectable dependencies for testability (Approach B DI). */
 export type ProxyFetchDeps = {
   undiciFetch?: FetchWithDispatcher;
+  profile?: "image-edits";
   nativeFetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 };
 
@@ -302,6 +304,14 @@ function getTargetUrl(input) {
   return String(input);
 }
 
+export class ProxyUnreachableError extends Error {
+  readonly code = "PROXY_UNREACHABLE";
+  readonly statusCode = 503;
+  constructor(readonly failure: ReturnType<typeof getProxyFailure>) {
+    super("Proxy unreachable");
+  }
+}
+
 export async function runWithProxyContext(
   proxyConfig,
   fn,
@@ -333,20 +343,14 @@ export async function runWithProxyContext(
   if (resolvedProxyUrl && !isVercelRelay) {
     const reachable = await isProxyReachable(resolvedProxyUrl);
     if (!reachable) {
-      const proxyLabel = proxyUrlForLogs(resolvedProxyUrl);
       if (directFallbackOnUnreachable) {
+        const proxyLabel = proxyUrlForLogs(resolvedProxyUrl);
         console.warn(
           `[ProxyFetch] Proxy unreachable (${proxyLabel}); using a direct connection for this request.`
         );
         return runDirect();
       }
-      const err = new Error(`[Proxy Fast-Fail] Proxy unreachable: ${proxyLabel}`) as Error & {
-        code?: string;
-        statusCode?: number;
-      };
-      err.code = "PROXY_UNREACHABLE";
-      err.statusCode = 503;
-      throw err;
+      throw new ProxyUnreachableError(getProxyFailure(resolvedProxyUrl));
     }
   }
 
@@ -430,14 +434,26 @@ async function patchedFetch(
     resolved = resolveProxyForRequest(targetUrl);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.error(`[ProxyFetch] Proxy configuration error: ${message}`);
+    if (deps.profile !== "image-edits") {
+      console.error(`[ProxyFetch] Proxy configuration error: ${message}`);
+    }
     throw error;
   }
   const { source, proxyUrl } = resolved;
 
   if (!proxyUrl) {
+    if (deps.profile === "image-edits") {
+      const send = deps.undiciFetch ?? undiciFetch;
+      return send(input, { ...options, dispatcher: getImageEditDispatcher() });
+    }
     // TLS fingerprint spoofing for direct connections (no proxy configured)
-    if (isTlsFingerprintEnabled() && tlsClient.available) {
+    // wreq-js removes the native abort listener at headers and may keep the socket
+    // open after body.cancel(). Use Undici for SSE on explicitly configured origins.
+    if (
+      isTlsFingerprintEnabled() &&
+      tlsClient.available &&
+      !requiresCancellableSseTransport(targetUrl, options)
+    ) {
       try {
         const store = tlsFingerprintContext.getStore();
         if (store) store.used = true;
@@ -606,7 +622,7 @@ async function patchedFetch(
   }
 
   try {
-    const dispatcher = createProxyDispatcher(proxyUrl);
+    const dispatcher = createProxyDispatcher(proxyUrl, deps.profile);
     const _undiciProxy =
       deps.undiciFetch ?? (undiciFetch as unknown as (...args: unknown[]) => Promise<Response>);
     return await _undiciProxy(input, {
@@ -614,9 +630,19 @@ async function patchedFetch(
       dispatcher,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`[ProxyFetch] Proxy request failed (${source}, fail-closed): ${message}`);
-    throw error;
+    // After dispatch the outcome is unknown. Never turn this into a preflight
+    // retry or let formatProviderError append a raw socket cause to a response.
+    const sink = appliedProxyContext.getStore();
+    const reason = proxyFailureReason(error?.cause?.code ?? error?.code);
+    if (deps.profile !== "image-edits") {
+      console.error(`[ProxyFetch] Proxy request failed (${source}, fail-closed): ${reason}`);
+    }
+    if (!sink || options.signal?.aborted || error?.name === "AbortError") throw error;
+    sink.transportFailed = true;
+    const safe = new Error("Upstream connection failed.");
+    safe.name =
+      error?.name === "TimeoutError" || error?.name === "BodyTimeoutError" ? error.name : "Error";
+    throw safe;
   }
 }
 

@@ -1,3 +1,8 @@
+import {
+  hasInternalImageEditToken,
+  IMAGE_EDIT_MAX_REQUEST_BYTES,
+  isInternalImageEditPath,
+} from "@/shared/utils/internalImageEditAuth";
 import { jwtVerify, SignJWT } from "jose";
 import { NextResponse, type NextRequest } from "next/server";
 import { getCachedSettings } from "../../lib/db/readCache";
@@ -256,9 +261,13 @@ export async function runAuthzPipeline(
 
   if (guardedPathname.startsWith("/api/") && method !== "GET" && method !== "OPTIONS") {
     const bodySizeSettings = await getBodySizeSettings();
+    const privateImageEdit =
+      isInternalImageEditPath(guardedPathname) && hasInternalImageEditToken(request.headers);
     const bodySizeRejection = checkBodySize(
       request,
-      getBodySizeLimit(guardedPathname, bodySizeSettings)
+      privateImageEdit
+        ? IMAGE_EDIT_MAX_REQUEST_BYTES
+        : getBodySizeLimit(guardedPathname, bodySizeSettings)
     );
     if (bodySizeRejection) {
       stampRouteResponse(bodySizeRejection, requestId, classification.routeClass);
